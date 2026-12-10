@@ -16,9 +16,9 @@ uv run pytest                             # test suite
 
 ### 3D Gaussian Splatting (Tanks & Temples `Train`)
 
-~268k splats trained in 4,200 steps on Apple Silicon (`20.9 dB` held-out PSNR). Click the frame to watch [the full clip](assets/western_pacific_713.mp4):
+~268k splats trained in 4,200 steps on Apple Silicon (`20.9 dB` held-out PSNR):
 
-[![Western Pacific 713 Gaussian splat vs. held-out photo (click for MP4)](assets/western_pacific_713_wipe.jpg)](assets/western_pacific_713.mp4)
+https://github.com/user-attachments/assets/4ff2e897-28d8-4807-b406-22118705fd03
 
 ```bash
 uv run python -m torchgfx.fit_splats --colmap outputs/tandt/train --steps 4200 --width 896 --clip outputs/western_pacific_713.mp4
@@ -29,8 +29,6 @@ uv run python -m torchgfx.fit_splats --colmap outputs/tandt/train --steps 4200 -
 2-triangle `.glb` relief plates optimized through Mitsuba's path tracer (`28.62 dB`) and TorchGFX's raster PBR shader (`27.83 dB`) vs. a conventional UV normal bake (`26.83 dB`):
 
 ![Western Pacific 713 relief plate comparison](assets/plate_comparison.jpg)
-
-https://github.com/user-attachments/assets/4ff2e897-28d8-4807-b406-22118705fd03
 
 ```bash
 uv run --with mitsuba==3.9.1 python examples/07_plate_comparison.py
