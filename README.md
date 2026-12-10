@@ -45,4 +45,4 @@ More standalone scripts live in `examples/` (`01`–`07`).
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Bundled LINEMOD duck capture is CC BY 4.0 ([attribution](torchgfx/data/linemod_duck/ATTRIBUTION.md)); *Tanks and Temples* `Train` is subject to the [original dataset terms](https://www.tanksandtemples.org/download/).
+MIT — see [LICENSE](LICENSE). Sample capture data in `torchgfx/data/` is CC BY 4.0 ([attribution](torchgfx/data/linemod_duck/ATTRIBUTION.md)).
