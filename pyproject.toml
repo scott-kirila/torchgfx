@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "torchgfx"
+version = "0.4.0"
+description = "A PyTorch-native graphics API with tile-binned rasterization, SDF raymarching, nn.Module shaders, and SDL3 presentation."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "pillow>=10.1.0",
+    "PySDL3>=0.9.8",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
