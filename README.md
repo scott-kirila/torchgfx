@@ -30,6 +30,8 @@ uv run python -m torchgfx.fit_splats --colmap outputs/tandt/train --steps 4200 -
 
 ![Western Pacific 713 relief plate comparison](assets/plate_comparison.jpg)
 
+https://github.com/user-attachments/assets/4ff2e897-28d8-4807-b406-22118705fd03
+
 ```bash
 uv run --with mitsuba==3.9.1 python examples/07_plate_comparison.py
 ```
