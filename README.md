@@ -1,6 +1,10 @@
 # TorchGFX
 
+![TorchGFX Sponza Atrium: Real-Time PBR + GI + TAA vs. 256-SPP BVH Path Tracer](assets/sponza_comparison.jpg)
+
 ## Fit a Gaussian splat from photographs
+
+![LINEMOD duck Gaussian splat comparison](assets/duck_fit_comparison.png)
 
 From the project root, run:
 
@@ -20,6 +24,8 @@ For headless use, add `--no-viewer` to fit, export, and print initial and final 
 
 ### Fit a full COLMAP scene and make a film
 
+![Western Pacific 713 Tanks and Temples Train Gaussian splat vs. held-out photo](assets/western_pacific_713_wipe.jpg)
+
 The locomotive example uses the **Train** capture from *Tanks and Temples* (Knapitsch, Park, Zhou, and Koltun, 2017) and the undistorted COLMAP preparation published with *3D Gaussian Splatting* (Kerbl et al., 2023). Extract the `tandt/train` directory from the authors' T&T+DB archive into `outputs/`. The capture is available under the dataset's non-commercial terms. [Original dataset and terms](https://www.tanksandtemples.org/download/) · [COLMAP archive](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/input/tandt_db.zip)
 
 ```bash
@@ -36,6 +42,8 @@ For your own capture, point `--colmap` at a directory containing `images/` and a
 Every eighth registered image in filename order is held out of color initialization, optimization, and density control. The published camera poses and sparse geometry come from the shared COLMAP reconstruction. Seed colors use tracks in at least two training photos. A distant shell initialized from training views fills directions such as the sky where feature triangulation is sparse. Adam fits the Gaussian parameters, and screen-space gradients drive splitting, cloning and pruning. Metal uses a differentiable tiled RGB compositor; the portable PyTorch training path samples calibrated image crops. The final PLY includes the distant Gaussians. The checkpoint directory records the camera split, training settings and saved steps.
 
 ## Fit a game material in two renderers
+
+![Western Pacific 713 relief plate comparison: path-traced reference, conventional bake, Mitsuba fit, and TorchGFX fit](assets/plate_comparison.jpg)
 
 The Western Pacific 713 example compares a conventional UV bake with two materials optimized from that same bake. The source is a procedural enamel-and-brass relief with 165,888 triangles. All three exported GLBs have two triangles and three 192 × 108 textures (base color, tangent-space normal, packed occlusion/roughness/metallic).
 
