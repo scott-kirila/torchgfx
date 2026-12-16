@@ -177,6 +177,21 @@ def _load_sans(size: int, weight: str = "regular") -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _load_serif(size: int, bold: bool = False) -> ImageFont.ImageFont:
+    candidates = (
+        ["/System/Library/Fonts/Supplemental/Georgia Bold.ttf", "/System/Library/Fonts/NewYork.ttf"]
+        if bold
+        else ["/System/Library/Fonts/Supplemental/Georgia.ttf", "/System/Library/Fonts/NewYork.ttf", "/System/Library/Fonts/Times.ttc"]
+    )
+    for fp in candidates:
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except OSError:
+                pass
+    return _load_sans(size, "medium" if bold else "regular")
+
+
 def _load_mono(size: int) -> ImageFont.ImageFont:
     for fp in ("/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/SFNSMono.ttf"):
         if Path(fp).exists():
@@ -242,6 +257,7 @@ def render_polar_heatmap_rgba(
     el_vals_deg: np.ndarray,
     size: int = 336,
     bg_rgb: tuple[int, int, int] = (20, 23, 30),
+    light_theme: bool = False,
 ) -> tuple[Image.Image, float, float, float]:
     """Render a silky-smooth anti-aliased 360° polar viewing-hemisphere confidence heatmap.
 
@@ -298,24 +314,30 @@ def render_polar_heatmap_rgba(
     # Elevation rings & subtle compass ticks
     f_lbl = _load_mono(11)
     f_ring = _load_mono(10)
+    ring_col = (44, 44, 42) if light_theme else (38, 38, 38)
+    ring_txt = (248, 248, 246) if light_theme else (214, 214, 210)
+    rim_col = (56, 56, 54) if light_theme else (82, 82, 80)
+    tick_col = (72, 72, 70) if light_theme else (116, 116, 112)
+    lbl_hi = (36, 36, 34) if light_theme else (182, 182, 178)
+    lbl_lo = (94, 94, 90) if light_theme else (136, 136, 132)
     for ring_el in (15.0, 35.0, 55.0):
         rr_i = radius * (EL_MAX_DEG - ring_el) / (EL_MAX_DEG - EL_MIN_DEG)
-        dr.ellipse([cx - rr_i, cy - rr_i, cx + rr_i, cy + rr_i], outline=(38, 38, 38), width=1)
-        dr.text((cx + 4, cy - rr_i + 1), f"{int(ring_el)}°", fill=(214, 214, 210), font=f_ring)
+        dr.ellipse([cx - rr_i, cy - rr_i, cx + rr_i, cy + rr_i], outline=ring_col, width=1)
+        dr.text((cx + 4, cy - rr_i + 1), f"{int(ring_el)}°", fill=ring_txt, font=f_ring)
 
-    dr.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], outline=(82, 82, 80), width=1)
+    dr.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], outline=rim_col, width=1)
     for deg in (0, 90, 180, -90):
         a = math.radians(deg)
         x0, y0 = cx + (radius - 4) * math.sin(a), cy + (radius - 4) * math.cos(a)
         x1, y1 = cx + (radius + 4) * math.sin(a), cy + (radius + 4) * math.cos(a)
-        dr.line([(x0, y0), (x1, y1)], fill=(116, 116, 112), width=1)
+        dr.line([(x0, y0), (x1, y1)], fill=tick_col, width=1)
 
-    dr.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=(224, 224, 220))
+    dr.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=(248, 248, 246))
 
-    dr.text((cx - 26, cy + radius + 7), "0° front", fill=(182, 182, 178), font=f_lbl)
-    dr.text((cx - 28, cy - radius - 19), "180° back", fill=(136, 136, 132), font=f_lbl)
-    dr.text((cx + radius + 6, cy - 6), "+90°", fill=(136, 136, 132), font=f_lbl)
-    dr.text((cx - radius - 34, cy - 6), "-90°", fill=(136, 136, 132), font=f_lbl)
+    dr.text((cx - 26, cy + radius + 7), "0° front", fill=lbl_hi, font=f_lbl)
+    dr.text((cx - 28, cy - radius - 19), "180° back", fill=lbl_lo, font=f_lbl)
+    dr.text((cx + radius + 6, cy - 6), "+90°", fill=lbl_lo, font=f_lbl)
+    dr.text((cx - radius - 34, cy - 6), "-90°", fill=lbl_lo, font=f_lbl)
     return img, cx, cy, radius
 
 
@@ -362,6 +384,7 @@ def run_diagnostic(
     dev: torch.device,
     start_az_override: float | None = None,
     start_el_override: float | None = None,
+    theme: str = "dark",
 ) -> None:
     spec = ASSET_SPECS[asset_key]
     glb_path = ensure_asset(asset_key, asset_dir)
@@ -585,28 +608,46 @@ def run_diagnostic(
             flush=True,
         )
 
-    # 3. Compose minimal cinema / technical plate (1280x720, matte #0a0a0a, zero cards/pills/bars)
+    # 3. Compose 1280x720 plate ("paper" = NeurIPS/CVPR white editorial; "dark" = minimal cinema)
     out_asset = out_dir / asset_key
     out_asset.mkdir(parents=True, exist_ok=True)
     vid_w, vid_h, fps = 1280, 720, 24
     radar_sz = 356
-    bg = (10, 10, 10)
-    hairline = (36, 36, 36)
-    ink_hi = (236, 236, 234)
-    ink_mid = (146, 146, 142)
-    ink_dim = (98, 98, 94)
+    is_paper = theme == "paper"
+    if is_paper:
+        bg = (249, 249, 247)
+        hairline = (212, 212, 208)
+        frame_col = (206, 206, 202)
+        ink_hi = (22, 22, 22)
+        ink_mid = (86, 86, 84)
+        ink_dim = (124, 124, 120)
+        pos_txt_col = (12, 122, 74)
+        neg_txt_col = (182, 36, 40)
+        f_title = _load_serif(22, bold=False)
+        f_sub = _load_sans(13, "regular")
+        f_model = _load_serif(18, bold=True)
+    else:
+        bg = (10, 10, 10)
+        hairline = (36, 36, 36)
+        frame_col = (34, 34, 34)
+        ink_hi = (236, 236, 234)
+        ink_mid = (146, 146, 142)
+        ink_dim = (98, 98, 94)
+        pos_txt_col = (108, 216, 158)
+        neg_txt_col = (232, 112, 106)
+        f_title = _load_sans(21, "regular")
+        f_sub = _load_sans(13, "light")
+        f_model = _load_sans(18, "medium")
 
     radar_bases: list[tuple[Image.Image, float, float, float]] = [
-        render_polar_heatmap_rgba(d.grid_prob, el_vals_deg, size=radar_sz, bg_rgb=bg) for d in diagnostics
+        render_polar_heatmap_rgba(d.grid_prob, el_vals_deg, size=radar_sz, bg_rgb=bg, light_theme=is_paper)
+        for d in diagnostics
     ]
 
     cb_w, cb_h = 148, 8
     cb_grad = _confidence_colormap(np.linspace(0.0, 1.0, cb_w, dtype=np.float32)[None, :].repeat(cb_h, axis=0))
     cb_img = Image.fromarray(cb_grad)
 
-    f_title = _load_sans(21, "regular")
-    f_sub = _load_sans(13, "light")
-    f_model = _load_sans(18, "medium")
     f_mono = _load_mono(13)
     f_mono_sm = _load_mono(12)
     grp_lbl = str(spec["group_label"])
@@ -623,27 +664,32 @@ def run_diagnostic(
         dr = ImageDraw.Draw(cv)
 
         # Quiet technical header
-        dr.text((24, 20), f"3D viewpoint reliability: ResNet-50 vs. ViT-B/16", fill=ink_hi, font=f_title)
+        title_str = (
+            "3D Viewpoint Reliability: ResNet-50 vs. ViT-B/16"
+            if is_paper
+            else "3D viewpoint reliability: ResNet-50 vs. ViT-B/16"
+        )
+        dr.text((24, 20), title_str, fill=ink_hi, font=f_title)
         dr.text(
-            (24, 48),
+            (24, 49),
             f"{spec['display_name']} · 360° viewing hemisphere + live loss.backward() camera paths via TorchGFX",
             fill=ink_mid,
             font=f_sub,
         )
         dr.text((vid_w - 24 - dr.textlength(status_txt, font=f_mono), 26), status_txt, fill=ink_mid, font=f_mono)
         dr.line([(24, 78), (vid_w - 24, 78)], fill=hairline, width=1)
-        # Clean vertical architectural divider splitting the two models
         dr.line([(vid_w // 2, 92), (vid_w // 2, 658)], fill=hairline, width=1)
 
         half_xs = (24, 662)
         half_w = 594
+        sub_letters = ("(a)", "(b)")
         for idx, diag in enumerate(diagnostics):
             hx = half_xs[idx]
             hy = 94
 
-            # Clean typography-only model header (no pills or boxes)
-            dr.text((hx, hy), diag.name, fill=ink_hi, font=f_model)
-            dr.text((hx, hy + 24), diag.subtitle, fill=ink_dim, font=f_mono_sm)
+            m_heading = f"{sub_letters[idx]} {diag.name}" if is_paper else diag.name
+            dr.text((hx, hy), m_heading, fill=ink_hi, font=f_model)
+            dr.text((hx, hy + 25), diag.subtitle, fill=ink_dim, font=f_mono_sm)
             cov_txt = f"coverage {diag.coverage_pct:.0f}%   mean {diag.mean_prob_pct:.1f}%"
             dr.text((hx + half_w - dr.textlength(cov_txt, font=f_mono_sm), hy + 6), cov_txt, fill=ink_mid, font=f_mono_sm)
 
@@ -662,7 +708,7 @@ def run_diagnostic(
             _draw_trajectory(rdr, min_pts, (238, 134, 124), (232, 96, 90))
 
             sx, sy = _polar_xy(start_az_deg, start_el_deg, rcx, rcy, rrad)
-            rdr.ellipse([sx - 5, sy - 5, sx + 5, sy + 5], fill=(242, 242, 240), outline=(10, 10, 10), width=2)
+            rdr.ellipse([sx - 5, sy - 5, sx + 5, sy + 5], fill=(248, 248, 246), outline=(16, 16, 16), width=2)
 
             rx0, ry0 = hx - 4, hy + 72
             cv.paste(radar_img, (rx0, ry0))
@@ -671,19 +717,19 @@ def run_diagnostic(
             dr.text((hx, cap_y), "360° viewing hemisphere", fill=ink_mid, font=f_mono_sm)
             dr.text((hx, cap_y + 18), f"center top ({int(EL_MAX_DEG)}°) · edge eye-level ({int(EL_MIN_DEG)}°)", fill=ink_dim, font=f_mono_sm)
 
-            # Right: Two clean borderless 212x212 3D camera plates (zero floating pills or progress bars)
+            # Right: Two clean 216x216 camera plates
             pv_x = hx + half_w - 216
             pv_sz = 216
             for row_i, (prefix, accent_col, snap, fr_u8) in enumerate(
                 [
-                    ("+grad", (102, 214, 154), diag.max_traj[i_max], diag.max_frames[i_max]),
-                    ("-grad", (232, 108, 102), diag.min_traj[i_min], diag.min_frames[i_min]),
+                    ("+grad", pos_txt_col, diag.max_traj[i_max], diag.max_frames[i_max]),
+                    ("-grad", neg_txt_col, diag.min_traj[i_min], diag.min_frames[i_min]),
                 ]
             ):
                 pv_y = hy + 54 + row_i * 264
                 im_pv = Image.fromarray(fr_u8).resize((pv_sz, pv_sz), Image.Resampling.LANCZOS)
                 cv.paste(im_pv, (pv_x, pv_y))
-                dr.rectangle([pv_x, pv_y, pv_x + pv_sz - 1, pv_y + pv_sz - 1], outline=(34, 34, 34), width=1)
+                dr.rectangle([pv_x, pv_y, pv_x + pv_sz - 1, pv_y + pv_sz - 1], outline=frame_col, width=1)
 
                 ty = pv_y + pv_sz + 8
                 short_lbl = (
@@ -692,7 +738,7 @@ def run_diagnostic(
                     .replace("pencil sharpener", "sharpener")
                     .replace("cassette player", "cassette")
                 )
-                lbl_col = (108, 216, 158) if snap.is_correct else (232, 112, 106)
+                lbl_col = pos_txt_col if snap.is_correct else neg_txt_col
                 dr.text((pv_x, ty), f"{prefix}", fill=accent_col, font=f_mono_sm)
                 dr.text((pv_x + 44, ty), f"{short_lbl[:11]} ({snap.top1_prob*100:.0f}%)", fill=lbl_col, font=f_mono_sm)
                 dr.text((pv_x, ty + 18), f"p({grp_lbl}) {snap.acc_prob*100:4.1f}%  ·  {snap.az_deg:+.0f}°/{snap.el_deg:.0f}°", fill=ink_dim, font=f_mono_sm)
@@ -702,14 +748,18 @@ def run_diagnostic(
         fy = 686
         dr.text((24, fy), "0%", fill=ink_dim, font=f_mono_sm)
         cv.paste(cb_img, (48, fy + 4))
+        if is_paper:
+            dr.rectangle([48, fy + 4, 48 + cb_w - 1, fy + 4 + cb_h - 1], outline=(160, 160, 156), width=1)
         dr.text((48 + cb_w + 8, fy), "100%", fill=ink_dim, font=f_mono_sm)
 
         lx = 266
-        dr.ellipse([lx, fy + 3, lx + 8, fy + 11], fill=(242, 242, 240))
+        start_fill = (250, 250, 248) if is_paper else (242, 242, 240)
+        start_out = (24, 24, 24) if is_paper else (242, 242, 240)
+        dr.ellipse([lx, fy + 3, lx + 8, fy + 11], fill=start_fill, outline=start_out, width=1)
         dr.text((lx + 14, fy), "start", fill=ink_mid, font=f_mono_sm)
-        dr.line([(lx + 72, fy + 7), (lx + 92, fy + 7)], fill=(102, 214, 154), width=2)
+        dr.line([(lx + 72, fy + 7), (lx + 92, fy + 7)], fill=pos_txt_col, width=2)
         dr.text((lx + 98, fy), "+grad peak", fill=ink_mid, font=f_mono_sm)
-        dr.line([(lx + 194, fy + 7), (lx + 214, fy + 7)], fill=(232, 108, 102), width=2)
+        dr.line([(lx + 194, fy + 7), (lx + 214, fy + 7)], fill=neg_txt_col, width=2)
         dr.text((lx + 220, fy), "-grad blind spot", fill=ink_mid, font=f_mono_sm)
 
         rt = "fixed 3D mesh & lights · 0 pixel edits · torchgfx"
@@ -746,10 +796,20 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--start-az", type=float, default=None)
     parser.add_argument("--start-el", type=float, default=None)
+    parser.add_argument("--theme", choices=["dark", "paper"], default="paper")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/vision_diagnostic"))
     parser.add_argument("--asset-dir", type=Path, default=Path("outputs/vision_backprop_assets"))
     args = parser.parse_args()
-    run_diagnostic(args.asset, args.steps, args.out_dir, args.asset_dir, gfx.default_device(), args.start_az, args.start_el)
+    run_diagnostic(
+        args.asset,
+        args.steps,
+        args.out_dir,
+        args.asset_dir,
+        gfx.default_device(),
+        args.start_az,
+        args.start_el,
+        theme=args.theme,
+    )
 
 
 if __name__ == "__main__":
