@@ -449,11 +449,30 @@ def _build_pbr_material(
     em_fac = mat_def.get("emissiveFactor", [0.0, 0.0, 0.0])
     exts = mat_def.get("extensions", {})
     em_strength = float(exts.get("KHR_materials_emissive_strength", {}).get("emissiveStrength", 1.0))
-    emission = (
-        float(em_fac[0]) * em_strength,
-        float(em_fac[1]) * em_strength,
-        float(em_fac[2]) * em_strength,
-    )
+    if "emissiveTexture" in mat_def:
+        # glTF multiplies emissiveFactor (typically [1, 1, 1]) by emissiveTexture, which is usually
+        # mostly black with small glowing accents. Since PBRMaterial uses uniform scalar emission,
+        # avoid flooding the whole surface with emissiveFactor when an emissiveTexture is present.
+        em_raw = _get_raw_rgba(mat_def.get("emissiveTexture"))
+        if em_raw is not None:
+            em_lin = srgb_to_linear(em_raw[1][:3])
+            em_mean = em_lin.mean(dim=(1, 2))
+            if float(em_mean.max().item()) < 0.08:
+                emission = (0.0, 0.0, 0.0)
+            else:
+                emission = (
+                    float(em_fac[0]) * float(em_mean[0].item()) * em_strength,
+                    float(em_fac[1]) * float(em_mean[1].item()) * em_strength,
+                    float(em_fac[2]) * float(em_mean[2].item()) * em_strength,
+                )
+        else:
+            emission = (0.0, 0.0, 0.0)
+    else:
+        emission = (
+            float(em_fac[0]) * em_strength,
+            float(em_fac[1]) * em_strength,
+            float(em_fac[2]) * em_strength,
+        )
 
     transmission = float(exts.get("KHR_materials_transmission", {}).get("transmissionFactor", 0.0))
     ior = float(exts.get("KHR_materials_ior", {}).get("ior", 1.5))

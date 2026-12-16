@@ -785,3 +785,28 @@ def test_pbr_ball_lens_inversion_chromatic_dispersion_and_glass_punctual_parity(
     assert thick_param.grad is not None and torch.isfinite(thick_param.grad).all() and abs(float(thick_param.grad.item())) > 0.0
     assert disp_param.grad is not None and torch.isfinite(disp_param.grad).all() and abs(float(disp_param.grad.item())) > 0.0
 
+
+def test_pbr_metal_cache_no_aba_aliasing_across_ephemeral_textures_and_lights() -> None:
+    """Verify _PBRMetalCache pins tensor refs so allocator data_ptr() reuse never returns stale textures or lights."""
+    dev = torch.device("mps" if MPS_AVAILABLE else "cpu")
+    quad = gfx.Mesh.plane(width=3.0, depth=3.0, device=dev)
+    cam = gfx.Camera.create(eye=(0.0, 2.5, 2.5), target=(0.0, 0.0, 0.0), aspect=1.0, device=dev)
+    env = EnvironmentIBL(torch.full((3, 16, 32), 0.35, dtype=torch.float32, device=dev), sun_dir=(0.0, 1.0, 0.0))
+    pipe = PBRPipeline(cull="none")
+
+    colors_seq = [(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9)]
+    rendered_means: list[Tensor] = []
+    with torch.no_grad():
+        for c in colors_seq:
+            tex_t = torch.tensor(c, dtype=torch.float32, device=dev).view(3, 1, 1).expand(3, 32, 32).contiguous()
+            mat = PBRMaterial(albedo=(1.0, 1.0, 1.0), metallic=0.0, roughness=0.7, albedo_map=gfx.Texture2D(tex_t))
+            pl_col = torch.tensor(c, dtype=torch.float32, device=dev)
+            pl = PointLight(position=torch.tensor([0.0, 1.5, 0.0], device=dev), color=pl_col, intensity=4.0, range=6.0)
+            gb = pipe.render_scene(32, 32, cam, [(quad, None, mat)], env, sun_color=(0.0, 0.0, 0.0), point_lights=[pl])
+            rendered_means.append(gb.color[10:22, 10:22, :3].mean(dim=(0, 1)).cpu())
+
+    assert float(rendered_means[0][0]) > float(rendered_means[0][1]) * 2.5
+    assert float(rendered_means[1][1]) > float(rendered_means[1][0]) * 2.5
+    assert float(rendered_means[2][2]) > float(rendered_means[2][0]) * 2.5
+
+

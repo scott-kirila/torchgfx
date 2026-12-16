@@ -3163,14 +3163,18 @@ class _PBRMetalCache:
 
     def __init__(self) -> None:
         self.geom_sig: tuple[Any, ...] | None = None
+        self.geom_refs: tuple[Tensor, ...] = ()
         self.geom_data: tuple[Tensor, ...] | None = None
         self.tex_sig: tuple[Any, ...] | None = None
+        self.tex_refs: tuple[Tensor, ...] = ()
         self.tex_arena: Tensor | None = None
         self.tex_map: dict[int, tuple[int, int, int, int]] = {}
         self.mat_sig: tuple[Any, ...] | None = None
+        self.mat_refs: tuple[Tensor, ...] = ()
         self.mat_floats_t: Tensor | None = None
         self.mat_meta_t: Tensor | None = None
         self.light_sig: tuple[Any, ...] | None = None
+        self.light_refs: tuple[Tensor, ...] = ()
         self.light_buf_t: Tensor | None = None
 
         self.v_cap: int = 0
@@ -3322,6 +3326,11 @@ class _PBRMetalCache:
             torch.cat(tr_glob_l, dim=0).contiguous() if tr_glob_l else empty_i,
         )
         self.geom_sig = sig
+        self.geom_refs = tuple(
+            t.detach()
+            for mesh, _, _ in instances
+            for t in (mesh.vertices, mesh.faces, mesh.normals, mesh.uvs)
+        )
         self.geom_data = packed
         return packed
 
@@ -3384,6 +3393,7 @@ class _PBRMetalCache:
                 self.tex_arena = torch.cat(chunks, dim=0).contiguous()
                 self.tex_map = tmap
             self.tex_sig = sig
+            self.tex_refs = tuple(t.detach() for t in unique_list)
 
         meta_ints: list[int] = []
         for _, _, mat in instances:
@@ -4038,22 +4048,27 @@ class PBRPipeline(nn.Module):
             return cache.dummy_f4x4, 0
 
         sig_tokens: list[Any] = [dev.type, dev.index or 0, len(point_lights), len(spot_lights)]
+        light_refs: list[Tensor] = []
         for pl in point_lights:
-            sig_tokens.extend(
-                [_cache_token(pl.position), _cache_token(pl.color), _cache_token(pl.intensity), _cache_token(pl.range)]
-            )
+            vals = (pl.position, pl.color, pl.intensity, pl.range)
+            for v in vals:
+                sig_tokens.append(_cache_token(v))
+                if isinstance(v, Tensor):
+                    light_refs.append(v.detach())
         for sl in spot_lights:
-            sig_tokens.extend(
-                [
-                    _cache_token(sl.position),
-                    _cache_token(sl.direction),
-                    _cache_token(sl.color),
-                    _cache_token(sl.intensity),
-                    _cache_token(sl.range),
-                    _cache_token(sl.inner_cone_deg),
-                    _cache_token(sl.outer_cone_deg),
-                ]
+            vals = (
+                sl.position,
+                sl.direction,
+                sl.color,
+                sl.intensity,
+                sl.range,
+                sl.inner_cone_deg,
+                sl.outer_cone_deg,
             )
+            for v in vals:
+                sig_tokens.append(_cache_token(v))
+                if isinstance(v, Tensor):
+                    light_refs.append(v.detach())
         lsig = tuple(sig_tokens)
         if cache.light_sig == lsig and cache.light_buf_t is not None:
             return cache.light_buf_t, total
@@ -4095,6 +4110,7 @@ class PBRPipeline(nn.Module):
 
         buf = torch.tensor(rows, dtype=torch.float32).to(device=dev, non_blocking=True).contiguous()
         cache.light_sig = lsig
+        cache.light_refs = tuple(light_refs)
         cache.light_buf_t = buf
         return buf, count
 
@@ -4325,24 +4341,27 @@ class PBRPipeline(nn.Module):
             dim=0,
         ).contiguous()
 
-        # Zero-sync material cache check (never calls .cpu() on cached MPS tensors!)
+        # Zero-sync material cache check (hold tensor refs so allocator cannot reuse data_ptr!)
         mat_tokens: list[Any] = [dev.type, dev.index or 0, tuple(tex_meta_ints)]
+        mat_refs: list[Tensor] = []
         for _, _, mat in instances:
-            mat_tokens.extend(
-                [
-                    _cache_token(mat.albedo),
-                    _cache_token(mat.metallic),
-                    _cache_token(mat.roughness),
-                    _cache_token(mat.ior),
-                    _cache_token(mat.transmission),
-                    _cache_token(mat.absorption_color),
-                    _cache_token(mat.emission),
-                    _cache_token(mat.normal_scale),
-                    _cache_token(mat.uv_scale),
-                    _cache_token(mat.thickness),
-                    _cache_token(mat.dispersion),
-                ]
+            mvals = (
+                mat.albedo,
+                mat.metallic,
+                mat.roughness,
+                mat.ior,
+                mat.transmission,
+                mat.absorption_color,
+                mat.emission,
+                mat.normal_scale,
+                mat.uv_scale,
+                mat.thickness,
+                mat.dispersion,
             )
+            for v in mvals:
+                mat_tokens.append(_cache_token(v))
+                if isinstance(v, Tensor):
+                    mat_refs.append(v.detach())
         mat_sig = tuple(mat_tokens)
         if cache.mat_sig == mat_sig and cache.mat_floats_t is not None and cache.mat_meta_t is not None:
             mat_floats_t = cache.mat_floats_t
@@ -4372,6 +4391,7 @@ class PBRPipeline(nn.Module):
             mat_floats_t = torch.tensor(mat_f_list, dtype=torch.float32, device=dev)
             mat_meta_t = torch.tensor(tex_meta_ints, dtype=torch.int32, device=dev)
             cache.mat_sig = mat_sig
+            cache.mat_refs = tuple(mat_refs)
             cache.mat_floats_t = mat_floats_t
             cache.mat_meta_t = mat_meta_t
 
