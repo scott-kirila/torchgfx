@@ -143,6 +143,13 @@ from .splat import (
     project_gaussians,
     quat_to_rotmat,
 )
+from .unified import (
+    UnifiedBuffer,
+    as_cpu_alias,
+    as_numpy_view,
+    unified_memory_available,
+    unified_to_cpu,
+)
 
 __version__ = "0.4.0"
 
@@ -194,10 +201,13 @@ __all__ = [
     "SpotLight",
     "TAAPass",
     "Texture2D",
+    "UnifiedBuffer",
     "UnlitShader",
     "VideoRecorder",
     "VignettePass",
     "VolumetricFogPass",
+    "as_cpu_alias",
+    "as_numpy_view",
     "build_sponza_atrium",
     "bvh_intersect_rays_pytorch",
     "calc_ao",
@@ -264,6 +274,8 @@ __all__ = [
     "transform_homogeneous",
     "transform_points",
     "translate",
+    "unified_memory_available",
+    "unified_to_cpu",
     "write_glb",
     "write_rgbe_hdr",
 ]

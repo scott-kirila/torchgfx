@@ -12,8 +12,11 @@ import subprocess
 import time
 from typing import Callable
 
+import torch
+
 from .math3d import Camera
 from .resources import Framebuffer
+from .unified import UnifiedBuffer
 
 
 @dataclass
@@ -110,6 +113,7 @@ class SDL3Window:
         self.mode_index = 0
         self.resized = False
         self._closed = False
+        self._present_buf: UnifiedBuffer | None = None
 
     def _apply_logical_presentation(self, logical_w: int, logical_h: int) -> None:
         sdl = self._sdl
@@ -200,10 +204,16 @@ class SDL3Window:
             self._sdl.SDL_SetWindowTitle(self._window, full_title.encode("utf-8"))
 
     def present(self, fb: Framebuffer, hud_suffix: str = "") -> None:
-        """Upload `(H, W, 4)` RGBA8 tensor directly via `data_ptr()` to SDL3 streaming texture."""
+        """Upload `(H, W, 4)` RGBA8 tensor directly via zero-copy unified `data_ptr()` to SDL3 streaming texture."""
         sdl = self._sdl
-        rgba8 = fb.to_uint8()  # Contiguous CPU (H, W, 4) uint8 (includes MPS->CPU sync)
-        tex_h, tex_w = int(rgba8.shape[0]), int(rgba8.shape[1])
+        tex_h, tex_w = fb.height, fb.width
+        if (
+            self._present_buf is None
+            or self._present_buf.device != fb.device
+            or tuple(self._present_buf.shape) != (tex_h, tex_w, 4)
+        ):
+            self._present_buf = UnifiedBuffer.empty((tex_h, tex_w, 4), dtype=torch.uint8, device=fb.device)
+        rgba8 = fb.to_uint8_view(out_buf=self._present_buf)
         if tex_w != self._tex_width or tex_h != self._tex_height:
             sdl.SDL_DestroyTexture(self._texture)
             self._tex_width = tex_w
@@ -321,13 +331,20 @@ class VideoRecorder:
             str(self.output_path),
         ]
         self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self._frame_buf: UnifiedBuffer | None = None
 
     def write_frame(self, fb: Framebuffer, gamma: float | None = None) -> None:
-        rgba8 = fb.to_uint8(gamma=gamma)
+        if (
+            self._frame_buf is None
+            or self._frame_buf.device != fb.device
+            or tuple(self._frame_buf.shape) != (fb.height, fb.width, 4)
+        ):
+            self._frame_buf = UnifiedBuffer.empty((fb.height, fb.width, 4), dtype=torch.uint8, device=fb.device)
+        rgba8 = fb.to_uint8_view(gamma=gamma, out_buf=self._frame_buf)
         assert rgba8.shape[1] == self.width and rgba8.shape[0] == self.height
         assert self._proc.stdin is not None
         try:
-            self._proc.stdin.write(rgba8.numpy().tobytes())
+            self._proc.stdin.write(memoryview(rgba8.numpy()))
         except BrokenPipeError as exc:
             _, stderr = self._proc.communicate()
             err_msg = stderr.decode("utf-8", errors="replace") if stderr else "Broken pipe"

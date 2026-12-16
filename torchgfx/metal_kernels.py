@@ -1299,6 +1299,29 @@ kernel void colorize_linear_depth_msl(
     }
     out_color[pix] = float4(col, 1.0f);
 }
+
+kernel void rgba_f32_to_u8_msl(
+    device const float4* in_rgba    [[buffer(0)]],
+    device uchar4*       out_u8     [[buffer(1)]],
+    constant int&        num_pixels [[buffer(2)]],
+    constant float&      inv_gamma  [[buffer(3)]],
+    uint                 pix        [[thread_position_in_grid]]
+) {
+    if (int(pix) >= num_pixels) {
+        return;
+    }
+    float4 c = clamp(in_rgba[pix], float4(0.0f), float4(1.0f));
+    if (inv_gamma > 0.0f) {
+        c.xyz = pow(max(c.xyz, float3(1e-8f)), float3(inv_gamma));
+    }
+    float4 scaled = c * 255.0f + 0.5f;
+    out_u8[pix] = uchar4(
+        uchar(clamp(scaled.x, 0.0f, 255.0f)),
+        uchar(clamp(scaled.y, 0.0f, 255.0f)),
+        uchar(clamp(scaled.z, 0.0f, 255.0f)),
+        uchar(clamp(scaled.w, 0.0f, 255.0f))
+    );
+}
 """
 )
 
@@ -2251,6 +2274,29 @@ def colorize_linear_depth(
     return torch.cat([rgb, torch.ones((height, width, 1), dtype=torch.float32, device=dev)], dim=-1)
 
 
+def metal_rgba_f32_to_u8(
+    fb_color: Tensor,
+    out_u8: Tensor,
+    gamma: float | None = None,
+) -> None:
+    """Fused Metal clamp + optional gamma + RGBA8 quantization directly into `out_u8` (`(H, W, 4)` uint8)."""
+    num_pixels = int(fb_color.shape[0]) * int(fb_color.shape[1])
+    if num_pixels == 0:
+        return
+    in_c = _as_contig_f32(fb_color)
+    inv_gamma = (1.0 / float(gamma)) if (gamma is not None and float(gamma) != 1.0) else 0.0
+    lib = get_metal_raster_library()
+    threads = ((num_pixels + 255) // 256) * 256
+    lib.rgba_f32_to_u8_msl(
+        in_c,
+        out_u8,
+        num_pixels,
+        float(inv_gamma),
+        threads=threads,
+        group_size=256,
+    )
+
+
 __all__ = [
     "METAL_ENABLED",
     "clear_metal_caches",
@@ -2261,4 +2307,5 @@ __all__ = [
     "metal_rasterize_and_shade_standard",
     "metal_rasterize_vis",
     "metal_render_hybrid_metaballs",
+    "metal_rgba_f32_to_u8",
 ]

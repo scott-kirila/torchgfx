@@ -810,3 +810,121 @@ def test_pbr_metal_cache_no_aba_aliasing_across_ephemeral_textures_and_lights() 
     assert float(rendered_means[2][2]) > float(rendered_means[2][0]) * 2.5
 
 
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="Metal MPS backend not available")
+def test_metal_pbr_autograd_full_parity() -> None:
+    """Verify Metal differentiable PBR (vis-buffer, trilinear mips, sky, IBL & lights) matches PyTorch autograd."""
+    dev = torch.device("mps")
+    w, h = 72, 60
+    pipe = PBRPipeline()
+    torch.manual_seed(99)
+    w_col = torch.randn((h, w, 3), device=dev)
+
+    for train_geom_cam in (True, False):
+        def _build():
+            torch.manual_seed(2026)
+            base_m = gfx.Mesh.uv_sphere(radius=0.85, lat_segments=20, lon_segments=28, device=dev)
+            verts = base_m.vertices.detach().clone().requires_grad_(train_geom_cam)
+            norms = base_m.normals.detach().clone().requires_grad_(train_geom_cam)
+            uvs = base_m.uvs.detach().clone().requires_grad_(train_geom_cam)
+            mesh = gfx.Mesh(vertices=verts, faces=base_m.faces, normals=norms, uvs=uvs)
+
+            tex_alb = gfx.Texture2D(torch.rand((3, 32, 32), device=dev) * 0.7 + 0.15, trainable=True)
+            nrm_raw = torch.rand((3, 32, 32), device=dev) * 0.2
+            nrm_raw[0] += 0.4
+            nrm_raw[1] += 0.4
+            nrm_raw[2] = 0.9
+            tex_nrm = gfx.Texture2D(nrm_raw, trainable=True)
+            tex_orm = gfx.Texture2D(torch.rand((3, 32, 32), device=dev) * 0.5 + 0.25, trainable=True)
+
+            mat = PBRMaterial(
+                albedo=torch.tensor([0.85, 0.72, 0.58], device=dev, requires_grad=True),
+                metallic=torch.tensor(0.45, device=dev, requires_grad=True),
+                roughness=torch.tensor(0.38, device=dev, requires_grad=True),
+                ior=torch.tensor(1.55, device=dev, requires_grad=True),
+                emission=torch.tensor([0.05, 0.02, 0.01], device=dev, requires_grad=True),
+                normal_scale=torch.tensor(0.85, device=dev, requires_grad=True),
+                uv_scale=torch.tensor([1.7, 1.3], device=dev, requires_grad=True),
+                albedo_map=tex_alb,
+                normal_map=tex_nrm,
+                orm_map=tex_orm,
+            )
+            eye = torch.tensor([0.25, 0.35, 2.35], device=dev, requires_grad=train_geom_cam)
+            cam = gfx.Camera.create(eye=eye, target=(0.0, 0.0, 0.0), aspect=w / float(h), device=dev)
+            env_map = EnvironmentIBL.sunlit_sky(device=dev).env_map.detach().clone().requires_grad_(True)
+            env = EnvironmentIBL.from_equirect(env_map)
+            sun_dir = torch.tensor([0.45, 0.72, 0.52], device=dev, requires_grad=True)
+            sun_col = torch.tensor([3.4, 3.0, 2.5], device=dev, requires_grad=True)
+            pl = PointLight(
+                position=torch.tensor([1.4, 0.9, 1.3], device=dev, requires_grad=True),
+                color=torch.tensor([1.0, 0.7, 0.4], device=dev, requires_grad=True),
+                intensity=torch.tensor(5.5, device=dev, requires_grad=True),
+                range=torch.tensor(5.0, device=dev, requires_grad=True),
+            )
+            sl = SpotLight(
+                position=torch.tensor([-1.5, 1.1, 1.4], device=dev, requires_grad=True),
+                direction=torch.tensor([0.65, -0.45, -0.60], device=dev, requires_grad=True),
+                color=torch.tensor([0.4, 0.8, 1.0], device=dev, requires_grad=True),
+                intensity=torch.tensor(7.0, device=dev, requires_grad=True),
+                range=torch.tensor(6.0, device=dev, requires_grad=True),
+                inner_cone_deg=torch.tensor(18.0, device=dev, requires_grad=True),
+                outer_cone_deg=torch.tensor(42.0, device=dev, requires_grad=True),
+            )
+            params: dict[str, Tensor] = {
+                "albedo": mat.albedo,
+                "metallic": mat.metallic,
+                "roughness": mat.roughness,
+                "ior": mat.ior,
+                "emission": mat.emission,
+                "normal_scale": mat.normal_scale,
+                "uv_scale": mat.uv_scale,
+                "tex_alb": tex_alb.data,
+                "tex_nrm": tex_nrm.data,
+                "tex_orm": tex_orm.data,
+                "env_map": env_map,
+                "sun_dir": sun_dir,
+                "sun_col": sun_col,
+                "pl_pos": pl.position,
+                "pl_col": pl.color,
+                "pl_int": pl.intensity,
+                "pl_rng": pl.range,
+                "sl_pos": sl.position,
+                "sl_dir": sl.direction,
+                "sl_col": sl.color,
+                "sl_int": sl.intensity,
+                "sl_rng": sl.range,
+                "sl_in": sl.inner_cone_deg,
+                "sl_out": sl.outer_cone_deg,
+            }
+            if train_geom_cam:
+                params.update({"verts": verts, "norms": norms, "uvs": uvs, "eye": eye})
+            return mesh, mat, cam, env, sun_dir, sun_col, [pl], [sl], params
+
+        r_in = _build()
+        with metal_enabled(False):
+            gb_r = pipe.render_scene(
+                w, h, r_in[2], [(r_in[0], None, r_in[1])], r_in[3],
+                sun_dir=r_in[4], sun_color=r_in[5], point_lights=r_in[6], spot_lights=r_in[7],
+            )
+            (gb_r.color[..., :3] * w_col).sum().backward()
+
+        m_in = _build()
+        with metal_enabled(True):
+            gb_m = pipe.render_scene(
+                w, h, m_in[2], [(m_in[0], None, m_in[1])], m_in[3],
+                sun_dir=m_in[4], sun_color=m_in[5], point_lights=m_in[6], spot_lights=m_in[7],
+            )
+            (gb_m.color[..., :3] * w_col).sum().backward()
+
+        assert torch.allclose(gb_m.depth, gb_r.depth, atol=1e-4)
+        col_rel = ((gb_m.color - gb_r.color).abs() / gb_r.color.abs().clamp(min=1.0)).max().item()
+        assert col_rel < 1e-3, f"train_geom_cam={train_geom_cam}: color rel diff {col_rel:.3e}"
+        for k in r_in[8]:
+            gr = r_in[8][k].grad
+            gm = m_in[8][k].grad
+            assert gr is not None and gm is not None and torch.isfinite(gm).all()
+            abs_e = (gm - gr).abs().max().item()
+            rel_e = abs_e / max(gr.abs().max().item(), 1e-4)
+            assert abs_e < 2e-3 or rel_e < 2.5e-3, f"geom={train_geom_cam} {k}: abs={abs_e:.3e} rel={rel_e:.3e}"
+
+
+

@@ -818,3 +818,234 @@ def test_mps_metal_vs_pytorch_splat_parity_if_available() -> None:
     # 6. 90-degree co-rotated (model + camera) SH invariance across degrees 1..3 on both PyTorch MPS and Metal MSL
     _run_corotated_sh_invariance_suite(dev, use_metal=False)
     _run_corotated_sh_invariance_suite(dev, use_metal=True)
+
+
+def test_metal_splat_autograd_full_parity_and_multiview() -> None:
+    """Verify fused Metal 3DGS forward+backward matches PyTorch across SH-3, depth, fb/cam grads & multi-view."""
+    import pytest
+
+    if not torch.backends.mps.is_available():
+        pytest.skip("Metal MPS backend not available")
+
+    from torchgfx.metal_kernels import metal_enabled
+
+    dev = torch.device("mps")
+    w, h = 53, 41
+
+    def _clone_cloud(src: GaussianCloud) -> GaussianCloud:
+        return GaussianCloud(
+            means3d=src.means3d.detach().clone(),
+            log_scales=src.log_scales.detach().clone(),
+            quats=src.quats.detach().clone(),
+            logit_opacities=src.logit_opacities.detach().clone(),
+            colors=src.colors.detach().clone(),
+            trainable=True,
+        )
+
+    torch.manual_seed(2026)
+    base = GaussianCloud.random_cloud(
+        num_points=40, bounds=0.55, scale_mean=0.14, opacity=0.48, sh_degree=3, trainable=True, seed=19, device=dev
+    )
+    with torch.no_grad():
+        base.colors[:, 1:, :].normal_(0.0, 0.12)
+
+    bg_col = torch.rand((h, w, 4), device=dev) * 0.25
+    bg_dep = torch.ones((h, w), device=dev)
+    bg_dep[12:28, 16:36] = 0.78
+    w_col = torch.randn((h, w, 4), device=dev)
+    w_dep = torch.randn((h, w), device=dev)
+
+    # 1. Full SH-3 + model matrix + depth occlusion + render_depth + fb.color/fb.depth grad for tile_size 16 & 8
+    m_mat = (
+        gfx.translate((0.08, -0.06, 0.04), device=dev)
+        @ gfx.rotate_axis_angle((0.3, 1.0, -0.2), 0.45, device=dev)
+        @ gfx.scale((1.12, 0.94, 1.05), device=dev)
+    )
+    cam = gfx.Camera.create(eye=(0.25, 0.18, 2.6), target=(0.0, 0.0, 0.0), aspect=w / float(h), device=dev)
+    for ts in (16, 8):
+        c_ref, c_mtl = _clone_cloud(base), _clone_cloud(base)
+        fb_ref = gfx.Framebuffer(color=bg_col.clone().requires_grad_(True), depth=bg_dep.clone().requires_grad_(True))
+        fb_mtl = gfx.Framebuffer(color=bg_col.clone().requires_grad_(True), depth=bg_dep.clone().requires_grad_(True))
+        pipe = SplatPipeline(tile_size=ts, depth_test=True, render_depth=True)
+
+        with metal_enabled(False):
+            o_ref = pipe(fb_ref, c_ref, cam, model=m_mat)
+            ((o_ref.color * w_col).sum() + (o_ref.depth * w_dep).sum()).backward()
+        with metal_enabled(True):
+            o_mtl = pipe(fb_mtl, c_mtl, cam, model=m_mat)
+            ((o_mtl.color * w_col).sum() + (o_mtl.depth * w_dep).sum()).backward()
+
+        assert torch.allclose(o_mtl.color, o_ref.color, atol=2e-4, rtol=1e-4)
+        assert torch.allclose(o_mtl.depth, o_ref.depth, atol=2e-4, rtol=1e-4)
+        assert torch.allclose(fb_mtl.color.grad, fb_ref.color.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(fb_mtl.depth.grad, fb_ref.depth.grad, atol=1e-4, rtol=1e-4)
+        for attr in ("means3d", "log_scales", "quats", "logit_opacities", "colors"):
+            g_ref = getattr(c_ref, attr).grad
+            g_mtl = getattr(c_mtl, attr).grad
+            assert g_ref is not None and g_mtl is not None
+            assert torch.allclose(g_mtl, g_ref, atol=1e-3, rtol=2e-3), f"ts={ts} {attr} grad mismatch"
+
+    # 2. Multi-view forward-before-backward + GaussianTrainer 2D gradient hook parity + camera/model grad
+    c_ref2, c_mtl2 = _clone_cloud(base), _clone_cloud(base)
+    tr_ref, tr_mtl = GaussianTrainer(c_ref2), GaussianTrainer(c_mtl2)
+    cam1 = gfx.Camera.create(eye=(0.0, 0.0, 2.5), target=(0.0, 0.0, 0.0), device=dev)
+    cam2 = gfx.Camera.create(eye=(1.4, 0.3, 2.1), target=(0.0, 0.0, 0.0), device=dev)
+    fb_mv = gfx.Framebuffer.create(48, 48, device=dev)
+    pipe_mv = SplatPipeline(tile_size=16)
+
+    with metal_enabled(False):
+        r1 = pipe_mv(fb_mv, c_ref2, cam1)
+        r2 = pipe_mv(fb_mv, c_ref2, cam2)
+        (r1.color.square().mean() + r2.color.square().mean()).backward()
+    with metal_enabled(True):
+        m1 = pipe_mv(fb_mv, c_mtl2, cam1)
+        m2 = pipe_mv(fb_mv, c_mtl2, cam2)
+        (m1.color.square().mean() + m2.color.square().mean()).backward()
+
+    assert torch.equal(tr_mtl.denom, tr_ref.denom)
+    assert torch.allclose(tr_mtl.average_grad_norms(), tr_ref.average_grad_norms(), atol=1e-4, rtol=1e-3)
+    assert torch.allclose(c_mtl2.means3d.grad, c_ref2.means3d.grad, atol=5e-4, rtol=2e-3)
+
+    eye_r = torch.tensor([0.3, 0.2, 2.6], device=dev, requires_grad=True)
+    eye_m = eye_r.detach().clone().requires_grad_(True)
+    c_cr, c_cm = _clone_cloud(base), _clone_cloud(base)
+    with metal_enabled(False):
+        cr_o = pipe_mv(fb_mv, c_cr, gfx.Camera.create(eye=eye_r, target=(0.0, 0.0, 0.0), device=dev))
+        cr_o.color[..., :3].square().mean().backward()
+    with metal_enabled(True):
+        cm_o = pipe_mv(fb_mv, c_cm, gfx.Camera.create(eye=eye_m, target=(0.0, 0.0, 0.0), device=dev))
+        cm_o.color[..., :3].square().mean().backward()
+    assert torch.allclose(eye_m.grad, eye_r.grad, atol=1e-3, rtol=2e-3)
+
+
+def test_fp16_sh_cloud_cpu_and_ply_roundtrip(tmp_path: Path) -> None:
+    """GaussianCloud sh_dtype=float16 supports concat, PLY round-trip, and CPU rendering."""
+    c1 = GaussianCloud.random_cloud(24, bounds=0.8, sh_degree=2, trainable=True, seed=3, device="cpu", sh_dtype=torch.float16)
+    c2 = GaussianCloud.random_cloud(16, bounds=0.8, sh_degree=2, trainable=False, seed=4, device="cpu", sh_dtype=torch.float16)
+    with torch.no_grad():
+        c1.colors[:, 1:, :].normal_(0.0, 0.1)
+    assert c1.sh_dtype == torch.float16 and c1.colors.dtype == torch.float16
+
+    merged = GaussianCloud.concat([c1, c2])
+    assert merged.num_points == 40
+    assert merged.sh_dtype == torch.float16
+
+    ply_path = tmp_path / "cloud_fp16.ply"
+    c1.save_ply(ply_path)
+    loaded16 = GaussianCloud.load_ply(ply_path, device="cpu", sh_dtype=torch.float16)
+    loaded32 = GaussianCloud.load_ply(ply_path, device="cpu", sh_dtype=torch.float32)
+    assert loaded16.colors.dtype == torch.float16
+    assert loaded32.colors.dtype == torch.float32
+    assert torch.allclose(loaded16.means3d, c1.means3d, atol=1e-6)
+    assert torch.allclose(loaded16.colors.float(), c1.colors.float(), atol=2e-3)
+    assert torch.allclose(loaded32.colors, c1.colors.float(), atol=2e-3)
+
+    cam = gfx.Camera.create(eye=(0.0, 0.0, 3.0), target=(0.0, 0.0, 0.0), device="cpu")
+    fb = gfx.Framebuffer.create(32, 32, device="cpu")
+    pipe = SplatPipeline(tile_size=16, precision="fp16")
+    out = pipe(fb, c1, cam)
+    out.color[..., :3].pow(2).mean().backward()
+    assert c1.colors.grad is not None and c1.colors.grad.dtype == torch.float16
+    assert torch.isfinite(c1.colors.grad).all()
+
+
+def test_metal_splat_fp16_sh_compositor_and_trainer_if_available(tmp_path: Path) -> None:
+    """Verify Metal fp16 SH + half4 compositor parity, mixed combos, GaussianTrainer, and MPS PLY I/O."""
+    if not torch.backends.mps.is_available():
+        return
+
+    dev = torch.device("mps")
+    cam = gfx.Camera.create(eye=(0.15, 0.25, 2.8), target=(0.0, 0.0, 0.0), fov_deg=50.0, aspect=1.0, device=dev)
+
+    # 1. Forward + backward parity across SH-0..3 and tile sizes 16/8
+    for sh_deg in (0, 1, 2, 3):
+        for ts in (16, 8):
+            seed = 300 + sh_deg * 10 + ts
+            c32 = GaussianCloud.random_cloud(
+                120, bounds=1.0, scale_mean=0.10, sh_degree=sh_deg, trainable=True, seed=seed, device=dev
+            )
+            if sh_deg >= 1:
+                with torch.no_grad():
+                    torch.manual_seed(seed + 1)
+                    c32.colors[:, 1:, :].normal_(0.0, 0.14)
+
+            c16 = GaussianCloud(
+                means3d=c32.means3d.detach().clone(),
+                log_scales=c32.log_scales.detach().clone(),
+                quats=c32.quats.detach().clone(),
+                logit_opacities=c32.logit_opacities.detach().clone(),
+                colors=c32.colors.detach().clone(),
+                trainable=True,
+                sh_dtype=torch.float16,
+            )
+            p32 = SplatPipeline(tile_size=ts, depth_test=True, render_depth=True, precision="fp32")
+            p16 = SplatPipeline(tile_size=ts, depth_test=True, render_depth=True, precision="fp16")
+
+            fb32 = gfx.Framebuffer.create(48, 48, device=dev)
+            fb16 = gfx.Framebuffer.create(48, 48, device=dev)
+            o32 = p32(fb32, c32, cam)
+            o16 = p16(fb16, c16, cam)
+
+            assert (o32.color - o16.color).abs().max().item() < 5e-3
+            assert (o32.depth - o16.depth).abs().max().item() < 5e-3
+
+            (o32.color.pow(2).mean() + 0.1 * o32.depth.mean()).backward()
+            (o16.color.pow(2).mean() + 0.1 * o16.depth.mean()).backward()
+            assert c16.colors.grad is not None and c16.colors.grad.dtype == torch.float16
+            for attr in ("means3d", "log_scales", "quats", "logit_opacities", "colors"):
+                g32 = getattr(c32, attr).grad.float()
+                g16 = getattr(c16, attr).grad.float()
+                assert torch.isfinite(g16).all()
+                rel = (g32 - g16).norm() / (g32.norm() + 1e-8)
+                assert float(rel.item()) < 2e-2, f"SH-{sh_deg} ts={ts} {attr} rel={rel.item()}"
+
+            with torch.no_grad():
+                inf32 = p32(gfx.Framebuffer.create(48, 48, device=dev), c32, cam)
+                inf16 = p16(gfx.Framebuffer.create(48, 48, device=dev), c16, cam)
+                assert (inf32.color - inf16.color).abs().max().item() < 5e-3
+
+    # 2. Mixed precision combinations: (fp16 SH + fp32 comp) and (fp32 SH + fp16 comp)
+    for sh_dt, prec in ((torch.float16, "fp32"), (torch.float32, "fp16")):
+        cm = GaussianCloud.random_cloud(60, bounds=0.9, sh_degree=2, trainable=True, seed=55, device=dev, sh_dtype=sh_dt)
+        pm = SplatPipeline(tile_size=16, precision=prec)
+        om = pm(gfx.Framebuffer.create(48, 48, device=dev), cm, cam)
+        om.color[..., :3].pow(2).mean().backward()
+        assert cm.colors.grad is not None and cm.colors.grad.dtype == sh_dt
+        assert torch.isfinite(cm.colors.grad).all()
+
+    # 3. GaussianTrainer Adam + densify_and_prune preserves fp16 SH without NaNs
+    cloud_tr = GaussianCloud.random_cloud(
+        200, bounds=0.9, scale_mean=0.09, sh_degree=2, trainable=True, seed=13, device=dev, sh_dtype=torch.float16
+    )
+    pipe_tr = SplatPipeline(tile_size=16, depth_test=False, precision="fp16")
+    trainer = GaussianTrainer(cloud_tr)
+    target = torch.full((48, 48, 3), 0.5, device=dev)
+    for _ in range(4):
+        trainer.zero_grad()
+        out_t = pipe_tr(gfx.Framebuffer.create(48, 48, device=dev), cloud_tr, cam)
+        loss_t = (out_t.color[..., :3] - target).pow(2).mean()
+        loss_t.backward()
+        trainer.step()
+        assert torch.isfinite(cloud_tr.colors).all()
+
+    stats = trainer.densify_and_prune(grad_threshold=1e-6, max_scale=0.08, min_opacity=0.005)
+    assert stats["cloned"] + stats["split"] > 0
+    assert cloud_tr.colors.dtype == torch.float16
+    trainer.zero_grad()
+    out_after = pipe_tr(gfx.Framebuffer.create(48, 48, device=dev), cloud_tr, cam)
+    (out_after.color[..., :3] - target).pow(2).mean().backward()
+    trainer.step()
+    assert torch.isfinite(cloud_tr.colors).all()
+
+    # 4. Unified-memory PLY save/load round-trip directly on MPS
+    ply_mps = tmp_path / "mps_cloud.ply"
+    c_ply = GaussianCloud.random_cloud(300, sh_degree=3, device=dev, sh_dtype=torch.float32)
+    with torch.no_grad():
+        c_ply.colors[:, 1:, :].normal_(0.0, 0.15)
+    c_ply.save_ply(ply_mps)
+    c_ld16 = GaussianCloud.load_ply(ply_mps, device=dev, sh_dtype=torch.float16)
+    assert c_ld16.device.type == "mps" and c_ld16.colors.dtype == torch.float16
+    assert torch.allclose(c_ld16.means3d, c_ply.means3d, atol=1e-6)
+    assert torch.allclose(c_ld16.colors.float(), c_ply.colors, atol=5e-3)
+
+

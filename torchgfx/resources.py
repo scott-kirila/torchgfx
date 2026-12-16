@@ -15,6 +15,7 @@ import torch.nn.functional as F
 
 from .device import default_device
 from .math3d import normalize
+from .unified import UnifiedBuffer, unified_memory_available
 
 
 @dataclass
@@ -72,13 +73,49 @@ class Framebuffer:
             device=self.device,
         )
 
-    def to_uint8(self, gamma: float | None = None) -> Tensor:
-        """Convert (H, W, 4) float RGBA in [0, 1] to contiguous CPU (H, W, 4) uint8 for SDL3 / PNG."""
+    def to_uint8_view(
+        self,
+        gamma: float | None = None,
+        out_buf: UnifiedBuffer | None = None,
+    ) -> Tensor:
+        """Convert `(H, W, 4)` float RGBA to a contiguous CPU `(H, W, 4)` uint8 view with zero-copy on Apple Silicon.
+
+        When running on MPS with unified memory and `METAL_ENABLED`, runs a single fused Metal
+        clamp+gamma+RGBA8 quantization kernel directly into `out_buf` (reusing the buffer with zero
+        per-frame allocation and zero GPU->CPU memcpy) and returns its CPU-aliased tensor view.
+        """
+        dev = self.color.device
+        h, w = self.height, self.width
+        if dev.type == "mps" and unified_memory_available():
+            from . import metal_kernels as _mk
+
+            if _mk.METAL_ENABLED:
+                if (
+                    out_buf is not None
+                    and out_buf.is_zero_copy
+                    and out_buf.device == dev
+                    and out_buf.dtype == torch.uint8
+                    and tuple(out_buf.shape) == (h, w, 4)
+                ):
+                    target = out_buf
+                else:
+                    target = UnifiedBuffer.empty((h, w, 4), dtype=torch.uint8, device=dev)
+                _mk.metal_rgba_f32_to_u8(self.color.detach(), target.gpu, gamma=gamma)
+                return target.refresh_cpu()
+
         rgba = self.color.detach().clamp(0.0, 1.0)
         if gamma is not None and gamma != 1.0:
             rgb = rgba[..., :3].clamp(min=1e-8).pow(1.0 / gamma)
             rgba = torch.cat([rgb, rgba[..., 3:4]], dim=-1)
-        return (rgba * 255.0 + 0.5).to(torch.uint8).cpu().contiguous()
+        u8 = (rgba * 255.0 + 0.5).to(torch.uint8)
+        if out_buf is not None and out_buf.dtype == torch.uint8 and tuple(out_buf.shape) == (h, w, 4):
+            out_buf.cpu.copy_(u8.cpu() if u8.device.type != "cpu" else u8)
+            return out_buf.cpu
+        return u8.cpu().contiguous()
+
+    def to_uint8(self, gamma: float | None = None) -> Tensor:
+        """Convert (H, W, 4) float RGBA in [0, 1] to contiguous CPU (H, W, 4) uint8 for SDL3 / PNG."""
+        return self.to_uint8_view(gamma=gamma)
 
     def save(self, path: str | Path, gamma: float | None = None) -> None:
         """Save the color attachment to an image file (PNG/JPG)."""

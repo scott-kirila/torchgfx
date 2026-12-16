@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import math
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 import torch
@@ -26,6 +26,7 @@ from . import metal_kernels as _mk
 from .device import default_device
 from .math3d import Camera, normalize, transform_homogeneous, transform_points
 from .resources import Framebuffer, Mesh, Texture2D, sample2d
+from .unified import UnifiedBuffer, as_cpu_alias
 
 # Standard real Spherical Harmonics basis normalization constants (degrees 0..3)
 _SH_C0 = 0.28209479177387814
@@ -187,6 +188,7 @@ class GaussianCloud(nn.Module):
         logit_opacities: Tensor,
         colors: Tensor,
         trainable: bool = False,
+        sh_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         assert means3d.ndim == 2 and means3d.shape[1] == 3, f"Expected means3d (N, 3), got {tuple(means3d.shape)}"
@@ -204,18 +206,24 @@ class GaussianCloud(nn.Module):
             f"Expected colors ({n}, 3) or SH ({n}, K, 3) with K in {_VALID_SH_BASES}, got {tuple(colors.shape)}"
         )
 
+        if sh_dtype is None:
+            color_dtype = torch.float16 if colors.dtype == torch.float16 else torch.float32
+        else:
+            assert sh_dtype in (torch.float32, torch.float16), f"Unsupported sh_dtype {sh_dtype}"
+            color_dtype = sh_dtype
+
         self._trainable = bool(trainable)
         self._means2d_grad_hook: Callable[[Tensor, Tensor, int, int], None] | None = None
 
         raw_tensors = {
-            "means3d": means3d,
-            "log_scales": log_scales,
-            "quats": quats,
-            "logit_opacities": logit_opacities,
-            "colors": colors,
+            "means3d": (means3d, torch.float32),
+            "log_scales": (log_scales, torch.float32),
+            "quats": (quats, torch.float32),
+            "logit_opacities": (logit_opacities, torch.float32),
+            "colors": (colors, color_dtype),
         }
-        for name, raw in raw_tensors.items():
-            clean = raw.detach().to(dtype=torch.float32).contiguous()
+        for name, (raw, target_dt) in raw_tensors.items():
+            clean = raw.detach().to(dtype=target_dt).contiguous()
             if self._trainable:
                 setattr(self, name, nn.Parameter(clean))
             else:
@@ -230,6 +238,10 @@ class GaussianCloud(nn.Module):
         if self.colors.ndim == 2:
             return 0
         return _BASES_TO_SH_DEGREE[int(self.colors.shape[1])]
+
+    @property
+    def sh_dtype(self) -> torch.dtype:
+        return self.colors.dtype
 
     @property
     def num_points(self) -> int:
@@ -281,6 +293,8 @@ class GaussianCloud(nn.Module):
         via `F.relu(raw_rgb)`.
         """
         cols = self.colors if indices is None else self.colors[indices]
+        if cols.dtype != torch.float32:
+            cols = cols.to(dtype=torch.float32)
         if cols.ndim == 2 or cols.shape[1] <= 1 or camera_pos is None:
             raw_rgb = cols if cols.ndim == 2 else cols[:, 0, :]
             return F.relu(raw_rgb)
@@ -310,13 +324,16 @@ class GaussianCloud(nn.Module):
         assert len(clouds) > 0, "Cannot concatenate an empty sequence of GaussianClouds."
         has_sh = any(c.colors.ndim == 3 for c in clouds)
         max_k = max((int(c.colors.shape[1]) if c.colors.ndim == 3 else 1) for c in clouds)
+        target_col_dt = (
+            torch.float16 if all(c.colors.dtype == torch.float16 for c in clouds) else torch.float32
+        )
         cols: list[Tensor] = []
         for c in clouds:
-            c_col = c.colors.detach()
+            c_col = c.colors.detach().to(dtype=target_col_dt)
             if has_sh:
                 c_3d = c_col.unsqueeze(1) if c_col.ndim == 2 else c_col
                 if c_3d.shape[1] < max_k:
-                    pad = torch.zeros((c.num_points, max_k - c_3d.shape[1], 3), dtype=torch.float32, device=c.device)
+                    pad = torch.zeros((c.num_points, max_k - c_3d.shape[1], 3), dtype=target_col_dt, device=c.device)
                     c_3d = torch.cat([c_3d, pad], dim=1)
                 cols.append(c_3d)
             else:
@@ -579,9 +596,11 @@ class GaussianCloud(nn.Module):
         trainable: bool = False,
         seed: int | None = 42,
         device: torch.device | str | None = None,
+        sh_dtype: torch.dtype = torch.float32,
     ) -> GaussianCloud:
         """Create a uniform random 3D Gaussian cloud (ideal initialization for inverse splatting)."""
         assert sh_degree in (0, 1, 2, 3), f"Expected sh_degree in (0, 1, 2, 3), got {sh_degree}"
+        assert sh_dtype in (torch.float32, torch.float16), f"Unsupported sh_dtype {sh_dtype}"
         dev = default_device(device)
         gen = torch.Generator(device="cpu")
         if seed is not None:
@@ -602,11 +621,11 @@ class GaussianCloud(nn.Module):
         quats = normalize(raw_q, eps=1e-8)
 
         logit_opac = _logit(opacity, device=dev).view(1, 1).expand(n, 1).clone()
-        rgb = (0.35 + 0.30 * torch.rand((n, 3), generator=gen, dtype=torch.float32)).to(dev)
+        rgb = (0.35 + 0.30 * torch.rand((n, 3), generator=gen, dtype=torch.float32)).to(device=dev, dtype=sh_dtype)
 
         if sh_degree >= 1:
             num_bases = (int(sh_degree) + 1) ** 2
-            sh = torch.zeros((n, num_bases, 3), dtype=torch.float32, device=dev)
+            sh = torch.zeros((n, num_bases, 3), dtype=sh_dtype, device=dev)
             sh[:, 0, :] = rgb
             colors = sh
         else:
@@ -619,6 +638,7 @@ class GaussianCloud(nn.Module):
             logit_opacities=logit_opac,
             colors=colors,
             trainable=trainable,
+            sh_dtype=sh_dtype,
         )
 
     def save_ply(self, path: str | Path) -> Path:
@@ -636,14 +656,14 @@ class GaussianCloud(nn.Module):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         n = self.num_points
 
-        xyz = self.means3d.detach().cpu().to(torch.float32).numpy()
+        xyz = as_cpu_alias(self.means3d, sync=True).to(torch.float32).numpy()
         normals = np.zeros((n, 3), dtype=np.float32)
 
-        if self.colors.ndim == 2:
-            base_rgb = self.colors.detach().cpu().to(torch.float32)
+        cols_cpu = as_cpu_alias(self.colors, sync=False).to(torch.float32)
+        if cols_cpu.ndim == 2:
+            base_rgb = cols_cpu
             rest_flat = np.empty((n, 0), dtype=np.float32)
         else:
-            cols_cpu = self.colors.detach().cpu().to(torch.float32)
             base_rgb = cols_cpu[:, 0, :]
             k = int(cols_cpu.shape[1])
             if k > 1:
@@ -652,9 +672,9 @@ class GaussianCloud(nn.Module):
                 rest_flat = np.empty((n, 0), dtype=np.float32)
 
         f_dc = ((base_rgb - 0.5) / _SH_C0).numpy()
-        opac = self.logit_opacities.detach().cpu().to(torch.float32).numpy()
-        scales = self.log_scales.detach().cpu().to(torch.float32).numpy()
-        rots = self.quats.detach().cpu().to(torch.float32).numpy()
+        opac = as_cpu_alias(self.logit_opacities, sync=False).to(torch.float32).numpy()
+        scales = as_cpu_alias(self.log_scales, sync=False).to(torch.float32).numpy()
+        rots = as_cpu_alias(self.quats, sync=False).to(torch.float32).numpy()
 
         n_rest = int(rest_flat.shape[1])
         prop_names = (
@@ -688,8 +708,10 @@ class GaussianCloud(nn.Module):
         path: str | Path,
         trainable: bool = False,
         device: torch.device | str | None = None,
+        sh_dtype: torch.dtype = torch.float32,
     ) -> GaussianCloud:
-        """Load a `GaussianCloud` from a standard 3DGS `.ply` file."""
+        """Load a `GaussianCloud` from a standard 3DGS `.ply` file directly into unified GPU memory on Apple Silicon."""
+        assert sh_dtype in (torch.float32, torch.float16), f"Unsupported sh_dtype {sh_dtype}"
         in_path = Path(path)
         dev = default_device(device)
 
@@ -741,8 +763,9 @@ class GaussianCloud(nn.Module):
                     log_scales=torch.empty((0, 3), dtype=torch.float32, device=dev),
                     quats=torch.empty((0, 4), dtype=torch.float32, device=dev),
                     logit_opacities=torch.empty((0, 1), dtype=torch.float32, device=dev),
-                    colors=torch.empty((0, 3), dtype=torch.float32, device=dev),
+                    colors=torch.empty((0, 3), dtype=sh_dtype, device=dev),
                     trainable=trainable,
+                    sh_dtype=sh_dtype,
                 )
 
             if endian:
@@ -758,45 +781,76 @@ class GaussianCloud(nn.Module):
                 for col_i, (nm, _) in enumerate(vertex_props):
                     verts[nm] = [float(r[col_i]) for r in rows]
 
-        xyz = np.stack([verts["x"], verts["y"], verts["z"]], axis=-1).astype(np.float32, copy=False)
-        scales = np.stack([verts["scale_0"], verts["scale_1"], verts["scale_2"]], axis=-1).astype(np.float32, copy=False)
-        rots = np.stack([verts["rot_0"], verts["rot_1"], verts["rot_2"], verts["rot_3"]], axis=-1).astype(
-            np.float32, copy=False
-        )
-        if "opacity" in prop_names:
-            opac = np.asarray(verts["opacity"], dtype=np.float32).reshape(n_verts, 1)
-        else:
-            opac = np.full((n_verts, 1), float(_logit(0.85).item()), dtype=np.float32)
+        # Populate unified GPU buffers directly in-place on CPU without intermediate `.to(dev)` staging copies
+        b_means = UnifiedBuffer.empty((n_verts, 3), dtype=torch.float32, device=dev)
+        m_np = b_means.numpy
+        m_np[:, 0] = verts["x"]
+        m_np[:, 1] = verts["y"]
+        m_np[:, 2] = verts["z"]
 
-        f_dc = np.stack([verts["f_dc_0"], verts["f_dc_1"], verts["f_dc_2"]], axis=-1).astype(np.float32, copy=False)
-        base_rgb = torch.from_numpy(f_dc.copy()) * _SH_C0 + 0.5
+        b_scales = UnifiedBuffer.empty((n_verts, 3), dtype=torch.float32, device=dev)
+        s_np = b_scales.numpy
+        s_np[:, 0] = verts["scale_0"]
+        s_np[:, 1] = verts["scale_1"]
+        s_np[:, 2] = verts["scale_2"]
+
+        b_rots = UnifiedBuffer.empty((n_verts, 4), dtype=torch.float32, device=dev)
+        r_np = b_rots.numpy
+        r_np[:, 0] = verts["rot_0"]
+        r_np[:, 1] = verts["rot_1"]
+        r_np[:, 2] = verts["rot_2"]
+        r_np[:, 3] = verts["rot_3"]
+
+        b_opac = UnifiedBuffer.empty((n_verts, 1), dtype=torch.float32, device=dev)
+        if "opacity" in prop_names:
+            b_opac.numpy[:, 0] = verts["opacity"]
+        else:
+            b_opac.numpy[:, 0] = float(_logit(0.85).item())
 
         rest_names = sorted(
             [nm for nm in prop_names if nm.startswith("f_rest_")],
             key=lambda s: int(s.split("_")[-1]),
         )
+        np_col_dt = np.float16 if sh_dtype == torch.float16 else np.float32
         if len(rest_names) == 0:
-            colors = base_rgb
+            b_cols = UnifiedBuffer.empty((n_verts, 3), dtype=sh_dtype, device=dev)
+            c_np = b_cols.numpy
+            c_np[:, 0] = (verts["f_dc_0"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+            c_np[:, 1] = (verts["f_dc_1"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+            c_np[:, 2] = (verts["f_dc_2"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
         else:
             n_rest = len(rest_names)
             if n_rest % 3 != 0:
                 raise ValueError(f"Expected multiple of 3 f_rest_* properties, got {n_rest}")
             k_extra = n_rest // 3
-            rest_arr = np.stack([verts[nm] for nm in rest_names], axis=-1).astype(np.float32, copy=False)
-            rest_t = torch.from_numpy(rest_arr.copy()).view(n_verts, 3, k_extra).transpose(1, 2).contiguous()
-            if (1 + k_extra) not in _VALID_SH_BASES:
-                # Truncate or pad to nearest supported SH degree <= 3 (up to 15 extra bases)
-                keep_extra = max(b - 1 for b in _VALID_SH_BASES if (b - 1) <= k_extra)
-                rest_t = rest_t[:, :keep_extra, :] if keep_extra > 0 else rest_t[:, :0, :]
-            colors = base_rgb if rest_t.shape[1] == 0 else torch.cat([base_rgb.unsqueeze(1), rest_t], dim=1)
+            keep_extra = k_extra if (1 + k_extra) in _VALID_SH_BASES else max(
+                b - 1 for b in _VALID_SH_BASES if (b - 1) <= k_extra
+            )
+            if keep_extra == 0:
+                b_cols = UnifiedBuffer.empty((n_verts, 3), dtype=sh_dtype, device=dev)
+                c_np = b_cols.numpy
+                c_np[:, 0] = (verts["f_dc_0"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+                c_np[:, 1] = (verts["f_dc_1"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+                c_np[:, 2] = (verts["f_dc_2"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+            else:
+                b_cols = UnifiedBuffer.empty((n_verts, 1 + keep_extra, 3), dtype=sh_dtype, device=dev)
+                c_np = b_cols.numpy
+                c_np[:, 0, 0] = (verts["f_dc_0"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+                c_np[:, 0, 1] = (verts["f_dc_1"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+                c_np[:, 0, 2] = (verts["f_dc_2"].astype(np.float32, copy=False) * _SH_C0 + 0.5).astype(np_col_dt, copy=False)
+                for ch in range(3):
+                    base_rest = ch * k_extra
+                    for j in range(keep_extra):
+                        c_np[:, 1 + j, ch] = verts[rest_names[base_rest + j]].astype(np_col_dt, copy=False)
 
         return cls(
-            means3d=torch.from_numpy(xyz.copy()).to(dev),
-            log_scales=torch.from_numpy(scales.copy()).to(dev),
-            quats=torch.from_numpy(rots.copy()).to(dev),
-            logit_opacities=torch.from_numpy(opac.copy()).to(dev),
-            colors=colors.to(dev),
+            means3d=b_means.commit_cpu_writes(),
+            log_scales=b_scales.commit_cpu_writes(),
+            quats=b_rots.commit_cpu_writes(),
+            logit_opacities=b_opac.commit_cpu_writes(),
+            colors=b_cols.commit_cpu_writes(),
             trainable=trainable,
+            sh_dtype=sh_dtype,
         )
 
 
@@ -1051,39 +1105,42 @@ using namespace metal;
 
 #pragma clang fp contract(off)
 
-inline float3 load_sh_coeff(device const float* colors, long cb, int k) {
+template<typename ColorT>
+inline float3 load_sh_coeff(device const ColorT* colors, long cb, int k) {
     long off = cb + long(k) * 3;
-    return float3(colors[off + 0], colors[off + 1], colors[off + 2]);
+    return float3(float(colors[off + 0]), float(colors[off + 1]), float(colors[off + 2]));
 }
 
-kernel void project_splats_msl(
-    device const float*  means3d         [[buffer(0)]],
-    device const float*  log_scales      [[buffer(1)]],
-    device const float4* quats           [[buffer(2)]],
-    device const float*  logit_opacities [[buffer(3)]],
-    device const float*  colors          [[buffer(4)]],
-    device const float*  eff_view        [[buffer(5)]],
-    device const float*  proj            [[buffer(6)]],
-    device const float*  model_mat       [[buffer(7)]],
-    device const float*  cam_eye         [[buffer(8)]],
-    device float*        out_depth_keys  [[buffer(9)]],
-    device short4*       out_boxes       [[buffer(10)]],
-    device float4*       out_splat_a     [[buffer(11)]],
-    device float4*       out_splat_b     [[buffer(12)]],
-    device float4*       out_splat_rgb   [[buffer(13)]],
-    constant int&        num_points      [[buffer(14)]],
-    constant int&        width           [[buffer(15)]],
-    constant int&        height          [[buffer(16)]],
-    constant int&        num_tx          [[buffer(17)]],
-    constant int&        num_ty          [[buffer(18)]],
-    constant int&        sh_bases        [[buffer(19)]],
-    constant int&        has_model       [[buffer(20)]],
-    constant int&        is_ortho        [[buffer(21)]],
-    constant float&      near_val        [[buffer(22)]],
-    constant float&      low_pass_eps    [[buffer(23)]],
-    constant float&      opacity_scale   [[buffer(24)]],
-    constant float&      scale_modifier  [[buffer(25)]],
-    uint                 gid             [[thread_position_in_grid]]
+template<typename ColorT, typename OutRgbT>
+inline void project_splats_impl(
+    device const float*   means3d,
+    device const float*   log_scales,
+    device const float4*  quats,
+    device const float*   logit_opacities,
+    device const ColorT*  colors,
+    device const float*   eff_view,
+    device const float*   proj,
+    device const float*   model_mat,
+    device const float*   cam_eye,
+    device float*         out_depth_keys,
+    device short4*        out_boxes,
+    device float4*        out_splat_a,
+    device float4*        out_splat_b,
+    device OutRgbT*       out_splat_rgb,
+    int                   num_points,
+    int                   width,
+    int                   height,
+    int                   num_tx,
+    int                   num_ty,
+    int                   sh_bases,
+    int                   has_model,
+    int                   is_ortho,
+    float                 near_val,
+    float                 low_pass_eps,
+    float                 opacity_scale,
+    float                 scale_modifier,
+    int                   tile_size,
+    uint                  gid
 ) {
     if (int(gid) >= num_points) {
         return;
@@ -1204,10 +1261,11 @@ kernel void project_splats_msl(
     float conic_xy = -cov_xy * inv_det;
     float conic_yy = cov_xx * inv_det;
 
-    int tx0 = clamp(int(floor((sx - rx) / 16.0f)), 0, num_tx - 1);
-    int tx1 = clamp(int(floor((sx + rx) / 16.0f)), 0, num_tx - 1);
-    int ty0 = clamp(int(floor((sy - ry) / 16.0f)), 0, num_ty - 1);
-    int ty1 = clamp(int(floor((sy + ry) / 16.0f)), 0, num_ty - 1);
+    float inv_ts = 1.0f / float(tile_size);
+    int tx0 = clamp(int(floor((sx - rx) * inv_ts)), 0, num_tx - 1);
+    int tx1 = clamp(int(floor((sx + rx) * inv_ts)), 0, num_tx - 1);
+    int ty0 = clamp(int(floor((sy - ry) * inv_ts)), 0, num_ty - 1);
+    int ty1 = clamp(int(floor((sy + ry) * inv_ts)), 0, num_ty - 1);
 
     float logit_o = logit_opacities[gid];
     float sig_o = 1.0f / (1.0f + exp(-logit_o));
@@ -1215,7 +1273,7 @@ kernel void project_splats_msl(
 
     float3 rgb;
     if (sh_bases <= 1) {
-        rgb = max(float3(colors[b3 + 0], colors[b3 + 1], colors[b3 + 2]), float3(0.0f));
+        rgb = max(float3(float(colors[b3 + 0]), float(colors[b3 + 1]), float(colors[b3 + 2])), float3(0.0f));
     } else {
         long cb = long(gid) * long(sh_bases * 3);
         float3 acc = load_sh_coeff(colors, cb, 0);
@@ -1280,8 +1338,546 @@ kernel void project_splats_msl(
     out_boxes[gid]      = short4(short(tx0), short(tx1), short(ty0), short(ty1));
     out_splat_a[gid]    = float4(sx, sy, conic_xx, conic_xy);
     out_splat_b[gid]    = float4(conic_yy, opac, z_ndc, 0.0f);
-    out_splat_rgb[gid]  = float4(rgb, 0.0f);
+    out_splat_rgb[gid]  = OutRgbT(float4(rgb, 0.0f));
 }
+
+#define DEFINE_PROJECT_KERNEL(NAME, COL_T, RGB_T)                                           \
+kernel void NAME(                                                                            \
+    device const float*  means3d         [[buffer(0)]],                                      \
+    device const float*  log_scales      [[buffer(1)]],                                      \
+    device const float4* quats           [[buffer(2)]],                                      \
+    device const float*  logit_opacities [[buffer(3)]],                                      \
+    device const COL_T*  colors          [[buffer(4)]],                                      \
+    device const float*  eff_view        [[buffer(5)]],                                      \
+    device const float*  proj            [[buffer(6)]],                                      \
+    device const float*  model_mat       [[buffer(7)]],                                      \
+    device const float*  cam_eye         [[buffer(8)]],                                      \
+    device float*        out_depth_keys  [[buffer(9)]],                                      \
+    device short4*       out_boxes       [[buffer(10)]],                                     \
+    device float4*       out_splat_a     [[buffer(11)]],                                     \
+    device float4*       out_splat_b     [[buffer(12)]],                                     \
+    device RGB_T*        out_splat_rgb   [[buffer(13)]],                                     \
+    constant int&        num_points      [[buffer(14)]],                                     \
+    constant int&        width           [[buffer(15)]],                                     \
+    constant int&        height          [[buffer(16)]],                                     \
+    constant int&        num_tx          [[buffer(17)]],                                     \
+    constant int&        num_ty          [[buffer(18)]],                                     \
+    constant int&        sh_bases        [[buffer(19)]],                                     \
+    constant int&        has_model       [[buffer(20)]],                                     \
+    constant int&        is_ortho        [[buffer(21)]],                                     \
+    constant float&      near_val        [[buffer(22)]],                                     \
+    constant float&      low_pass_eps    [[buffer(23)]],                                     \
+    constant float&      opacity_scale   [[buffer(24)]],                                     \
+    constant float&      scale_modifier  [[buffer(25)]],                                     \
+    constant int&        tile_size       [[buffer(26)]],                                     \
+    uint                 gid             [[thread_position_in_grid]]                         \
+) {                                                                                          \
+    project_splats_impl<COL_T, RGB_T>(                                                       \
+        means3d, log_scales, quats, logit_opacities, colors,                                 \
+        eff_view, proj, model_mat, cam_eye,                                                  \
+        out_depth_keys, out_boxes, out_splat_a, out_splat_b, out_splat_rgb,                  \
+        num_points, width, height, num_tx, num_ty, sh_bases, has_model, is_ortho,            \
+        near_val, low_pass_eps, opacity_scale, scale_modifier, tile_size, gid                \
+    );                                                                                       \
+}
+
+DEFINE_PROJECT_KERNEL(project_splats_msl,       float, float4)
+DEFINE_PROJECT_KERNEL(project_splats_f16c_msl,  half,  float4)
+DEFINE_PROJECT_KERNEL(project_splats_f16r_msl,  float, half4)
+DEFINE_PROJECT_KERNEL(project_splats_f16cr_msl, half,  half4)
+
+template<typename ColorT>
+inline void store_sh_grad(device ColorT* d_colors, long cb, int k, float3 v) {
+    long off = cb + long(k) * 3;
+    d_colors[off + 0] = ColorT(v.x);
+    d_colors[off + 1] = ColorT(v.y);
+    d_colors[off + 2] = ColorT(v.z);
+}
+
+template<typename ColorT>
+inline void project_splats_backward_impl(
+    device const float*   means3d,
+    device const float*   log_scales,
+    device const float4*  quats,
+    device const float*   logit_opacities,
+    device const ColorT*  colors,
+    device const float*   eff_view,
+    device const float*   proj,
+    device const float*   model_mat,
+    device const float*   cam_eye,
+    device const float*   depth_keys,
+    device const float4*  d_splat_a,
+    device const float4*  d_splat_b,
+    device const float4*  d_splat_rgb,
+    device float*         d_means3d,
+    device float*         d_log_scales,
+    device float4*        d_quats,
+    device float*         d_logit_opacities,
+    device ColorT*        d_colors,
+    constant const long*  pi,
+    constant const float* pf,
+    uint                  gid
+) {
+    // pi: [0]=num_points, [1]=width, [2]=height, [3]=sh_bases, [4]=has_model, [5]=is_ortho
+    // pf: [0]=near_val, [1]=low_pass_eps, [2]=opacity_scale, [3]=scale_modifier
+    int num_points = int(pi[0]);
+    if (int(gid) >= num_points) {
+        return;
+    }
+    int width      = int(pi[1]);
+    int height     = int(pi[2]);
+    int sh_bases   = int(pi[3]);
+    int has_model  = int(pi[4]);
+    int is_ortho   = int(pi[5]);
+
+    float near_val       = pf[0];
+    float low_pass_eps   = pf[1];
+    float opacity_scale  = pf[2];
+    float scale_modifier = pf[3];
+
+    long b3 = long(gid) * 3;
+    int col_stride = (sh_bases > 1) ? (sh_bases * 3) : 3;
+    long cb = long(gid) * long(col_stride);
+
+    if (depth_keys[gid] > 1.0f) {
+        d_means3d[b3 + 0] = 0.0f;
+        d_means3d[b3 + 1] = 0.0f;
+        d_means3d[b3 + 2] = 0.0f;
+        d_log_scales[b3 + 0] = 0.0f;
+        d_log_scales[b3 + 1] = 0.0f;
+        d_log_scales[b3 + 2] = 0.0f;
+        d_quats[gid] = float4(0.0f);
+        d_logit_opacities[gid] = 0.0f;
+        for (int i = 0; i < col_stride; ++i) {
+            d_colors[cb + i] = ColorT(0.0f);
+        }
+        return;
+    }
+
+    float4 ga = d_splat_a[gid];
+    float4 gb = d_splat_b[gid];
+    float3 grgb = d_splat_rgb[gid].xyz;
+
+    float d_sx    = ga.x;
+    float d_sy    = ga.y;
+    float d_cxx   = ga.z;
+    float d_cxy   = ga.w;
+    float d_cyy   = gb.x;
+    float d_opac  = gb.y;
+    float d_z_ndc = gb.z;
+
+    // 1. Recompute forward view / clip coordinates
+    float3 p_local = float3(means3d[b3 + 0], means3d[b3 + 1], means3d[b3 + 2]);
+    float xv_raw = p_local.x * eff_view[0]  + p_local.y * eff_view[1]  + p_local.z * eff_view[2]  + eff_view[3];
+    float yv_raw = p_local.x * eff_view[4]  + p_local.y * eff_view[5]  + p_local.z * eff_view[6]  + eff_view[7];
+    float zv_raw = p_local.x * eff_view[8]  + p_local.y * eff_view[9]  + p_local.z * eff_view[10] + eff_view[11];
+    float wv_raw = p_local.x * eff_view[12] + p_local.y * eff_view[13] + p_local.z * eff_view[14] + eff_view[15];
+    bool div_wv = (fabs(wv_raw) >= 1e-8f && wv_raw != 1.0f);
+    float inv_wv = div_wv ? (1.0f / wv_raw) : 1.0f;
+    float xv = xv_raw * inv_wv;
+    float yv = yv_raw * inv_wv;
+    float zv = zv_raw * inv_wv;
+
+    float xc = xv * proj[0]  + yv * proj[1]  + zv * proj[2]  + proj[3];
+    float yc = xv * proj[4]  + yv * proj[5]  + zv * proj[6]  + proj[7];
+    float zc = xv * proj[8]  + yv * proj[9]  + zv * proj[10] + proj[11];
+    float wc_raw = xv * proj[12] + yv * proj[13] + zv * proj[14] + proj[15];
+    float wc = (is_ortho != 0) ? 1.0f : max(wc_raw, 1e-7f);
+    float inv_wc = 1.0f / wc;
+    float ndc_x = xc * inv_wc;
+    float ndc_y = yc * inv_wc;
+    float z_ndc = zc * inv_wc;
+
+    float hw = 0.5f * float(width);
+    float hh = 0.5f * float(height);
+
+    // 2. Opacity backward
+    float logit_o = logit_opacities[gid];
+    float sig_o = 1.0f / (1.0f + exp(-logit_o));
+    float raw_opac = sig_o * opacity_scale;
+    float d_raw_opac = (raw_opac > 0.0f && raw_opac < 1.0f) ? d_opac : 0.0f;
+    d_logit_opacities[gid] = d_raw_opac * opacity_scale * sig_o * (1.0f - sig_o);
+
+    // 3. SH / color backward + view-direction gradient into p_local
+    float3 d_p_sh = float3(0.0f);
+    if (sh_bases <= 1) {
+        float3 c0 = float3(float(colors[cb + 0]), float(colors[cb + 1]), float(colors[cb + 2]));
+        float3 d_acc = select(float3(0.0f), grgb, c0 > 0.0f);
+        d_colors[cb + 0] = ColorT(d_acc.x);
+        d_colors[cb + 1] = ColorT(d_acc.y);
+        d_colors[cb + 2] = ColorT(d_acc.z);
+    } else {
+        float3 wpt = p_local;
+        float ww = 1.0f;
+        bool div_ww = false;
+        if (has_model != 0) {
+            float wx = p_local.x * model_mat[0]  + p_local.y * model_mat[1]  + p_local.z * model_mat[2]  + model_mat[3];
+            float wy = p_local.x * model_mat[4]  + p_local.y * model_mat[5]  + p_local.z * model_mat[6]  + model_mat[7];
+            float wz = p_local.x * model_mat[8]  + p_local.y * model_mat[9]  + p_local.z * model_mat[10] + model_mat[11];
+            ww = p_local.x * model_mat[12] + p_local.y * model_mat[13] + p_local.z * model_mat[14] + model_mat[15];
+            div_ww = (fabs(ww) >= 1e-8f && ww != 1.0f);
+            wpt = div_ww ? (float3(wx, wy, wz) / ww) : float3(wx, wy, wz);
+        }
+        float3 cam_p = float3(cam_eye[0], cam_eye[1], cam_eye[2]);
+        float3 diff = wpt - cam_p;
+        float diff_len = length(diff);
+        float diff_denom = max(diff_len, 1e-8f);
+        float3 dir_w = diff / diff_denom;
+        float3 dir = dir_w;
+
+        float3 mc0 = float3(1.0f, 0.0f, 0.0f);
+        float3 mc1 = float3(0.0f, 1.0f, 0.0f);
+        float3 mc2 = float3(0.0f, 0.0f, 1.0f);
+        float ldir_len = 1.0f;
+        if (has_model != 0) {
+            mc0 = float3(model_mat[0], model_mat[4], model_mat[8]);
+            mc1 = float3(model_mat[1], model_mat[5], model_mat[9]);
+            mc2 = float3(model_mat[2], model_mat[6], model_mat[10]);
+            mc0 /= max(length(mc0), 1e-8f);
+            mc1 /= max(length(mc1), 1e-8f);
+            mc2 /= max(length(mc2), 1e-8f);
+            float3 ldir = float3(dot(dir_w, mc0), dot(dir_w, mc1), dot(dir_w, mc2));
+            ldir_len = length(ldir);
+            dir = ldir / max(ldir_len, 1e-8f);
+        }
+
+        float x = dir.x;
+        float y = dir.y;
+        float z = dir.z;
+        float xx = x * x, yy = y * y, zz = z * z;
+        float xy = x * y, yz = y * z, xz = x * z;
+
+        float3 c0 = load_sh_coeff(colors, cb, 0);
+        float3 c1 = load_sh_coeff(colors, cb, 1);
+        float3 c2 = load_sh_coeff(colors, cb, 2);
+        float3 c3 = load_sh_coeff(colors, cb, 3);
+        float3 acc = c0 + 0.4886025119f * (-y * c1 + z * c2 - x * c3);
+
+        float3 c4 = 0, c5 = 0, c6 = 0, c7 = 0, c8 = 0;
+        float3 c9 = 0, c10 = 0, c11 = 0, c12 = 0, c13 = 0, c14 = 0, c15 = 0;
+        if (sh_bases >= 9) {
+            c4 = load_sh_coeff(colors, cb, 4);
+            c5 = load_sh_coeff(colors, cb, 5);
+            c6 = load_sh_coeff(colors, cb, 6);
+            c7 = load_sh_coeff(colors, cb, 7);
+            c8 = load_sh_coeff(colors, cb, 8);
+            acc += (
+                1.0925484306f * xy * c4
+                - 1.0925484306f * yz * c5
+                + 0.3153915653f * (2.0f * zz - xx - yy) * c6
+                - 1.0925484306f * xz * c7
+                + 0.5462742153f * (xx - yy) * c8
+            );
+            if (sh_bases >= 16) {
+                c9  = load_sh_coeff(colors, cb, 9);
+                c10 = load_sh_coeff(colors, cb, 10);
+                c11 = load_sh_coeff(colors, cb, 11);
+                c12 = load_sh_coeff(colors, cb, 12);
+                c13 = load_sh_coeff(colors, cb, 13);
+                c14 = load_sh_coeff(colors, cb, 14);
+                c15 = load_sh_coeff(colors, cb, 15);
+                acc += (
+                    -0.5900435899f * y * (3.0f * xx - yy) * c9
+                    + 2.8906114426f * xy * z * c10
+                    - 0.4570457995f * y * (4.0f * zz - xx - yy) * c11
+                    + 0.3731763326f * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * c12
+                    - 0.4570457995f * x * (4.0f * zz - xx - yy) * c13
+                    + 1.4453057213f * z * (xx - yy) * c14
+                    - 0.5900435899f * x * (xx - 3.0f * yy) * c15
+                );
+            }
+        }
+
+        float3 d_acc = select(float3(0.0f), grgb, acc > 0.0f);
+        store_sh_grad(d_colors, cb, 0, d_acc);
+        store_sh_grad(d_colors, cb, 1, (-0.4886025119f * y) * d_acc);
+        store_sh_grad(d_colors, cb, 2, ( 0.4886025119f * z) * d_acc);
+        store_sh_grad(d_colors, cb, 3, (-0.4886025119f * x) * d_acc);
+
+        float dx_sh = -0.4886025119f * dot(d_acc, c3);
+        float dy_sh = -0.4886025119f * dot(d_acc, c1);
+        float dz_sh =  0.4886025119f * dot(d_acc, c2);
+
+        if (sh_bases >= 9) {
+            store_sh_grad(d_colors, cb, 4, ( 1.0925484306f * xy) * d_acc);
+            store_sh_grad(d_colors, cb, 5, (-1.0925484306f * yz) * d_acc);
+            store_sh_grad(d_colors, cb, 6, ( 0.3153915653f * (2.0f * zz - xx - yy)) * d_acc);
+            store_sh_grad(d_colors, cb, 7, (-1.0925484306f * xz) * d_acc);
+            store_sh_grad(d_colors, cb, 8, ( 0.5462742153f * (xx - yy)) * d_acc);
+
+            float g4 = dot(d_acc, c4);
+            float g5 = dot(d_acc, c5);
+            float g6 = dot(d_acc, c6);
+            float g7 = dot(d_acc, c7);
+            float g8 = dot(d_acc, c8);
+            dx_sh += 1.0925484306f * y * g4 + 0.3153915653f * (-2.0f * x) * g6 - 1.0925484306f * z * g7 + 0.5462742153f * (2.0f * x) * g8;
+            dy_sh += 1.0925484306f * x * g4 - 1.0925484306f * z * g5 + 0.3153915653f * (-2.0f * y) * g6 + 0.5462742153f * (-2.0f * y) * g8;
+            dz_sh += -1.0925484306f * y * g5 + 0.3153915653f * (4.0f * z) * g6 - 1.0925484306f * x * g7;
+
+            if (sh_bases >= 16) {
+                store_sh_grad(d_colors, cb, 9,  (-0.5900435899f * y * (3.0f * xx - yy)) * d_acc);
+                store_sh_grad(d_colors, cb, 10, ( 2.8906114426f * xy * z) * d_acc);
+                store_sh_grad(d_colors, cb, 11, (-0.4570457995f * y * (4.0f * zz - xx - yy)) * d_acc);
+                store_sh_grad(d_colors, cb, 12, ( 0.3731763326f * z * (2.0f * zz - 3.0f * xx - 3.0f * yy)) * d_acc);
+                store_sh_grad(d_colors, cb, 13, (-0.4570457995f * x * (4.0f * zz - xx - yy)) * d_acc);
+                store_sh_grad(d_colors, cb, 14, ( 1.4453057213f * z * (xx - yy)) * d_acc);
+                store_sh_grad(d_colors, cb, 15, (-0.5900435899f * x * (xx - 3.0f * yy)) * d_acc);
+
+                float g9  = dot(d_acc, c9);
+                float g10 = dot(d_acc, c10);
+                float g11 = dot(d_acc, c11);
+                float g12 = dot(d_acc, c12);
+                float g13 = dot(d_acc, c13);
+                float g14 = dot(d_acc, c14);
+                float g15 = dot(d_acc, c15);
+
+                dx_sh += -0.5900435899f * (6.0f * xy) * g9
+                       +  2.8906114426f * yz * g10
+                       -  0.4570457995f * (-2.0f * xy) * g11
+                       +  0.3731763326f * (-6.0f * xz) * g12
+                       -  0.4570457995f * (4.0f * zz - 3.0f * xx - yy) * g13
+                       +  1.4453057213f * (2.0f * xz) * g14
+                       -  0.5900435899f * (3.0f * xx - 3.0f * yy) * g15;
+
+                dy_sh += -0.5900435899f * (3.0f * xx - 3.0f * yy) * g9
+                       +  2.8906114426f * xz * g10
+                       -  0.4570457995f * (4.0f * zz - xx - 3.0f * yy) * g11
+                       +  0.3731763326f * (-6.0f * yz) * g12
+                       -  0.4570457995f * (-2.0f * xy) * g13
+                       +  1.4453057213f * (-2.0f * yz) * g14
+                       -  0.5900435899f * (-6.0f * xy) * g15;
+
+                dz_sh +=  2.8906114426f * xy * g10
+                       -  0.4570457995f * (8.0f * yz) * g11
+                       +  0.3731763326f * (6.0f * zz - 3.0f * xx - 3.0f * yy) * g12
+                       -  0.4570457995f * (8.0f * xz) * g13
+                       +  1.4453057213f * (xx - yy) * g14;
+            }
+        }
+
+        float3 d_dir = float3(dx_sh, dy_sh, dz_sh);
+        float3 d_dir_w = d_dir;
+        if (has_model != 0) {
+            float3 d_ldir = (ldir_len >= 1e-8f) ? ((d_dir - dot(d_dir, dir) * dir) / ldir_len) : (d_dir / 1e-8f);
+            d_dir_w = d_ldir.x * mc0 + d_ldir.y * mc1 + d_ldir.z * mc2;
+        }
+        float3 d_wpt = (diff_len >= 1e-8f) ? ((d_dir_w - dot(d_dir_w, dir_w) * dir_w) / diff_len) : (d_dir_w / 1e-8f);
+        if (has_model != 0) {
+            float inv_ww = div_ww ? (1.0f / ww) : 1.0f;
+            float3 d_wxyz = d_wpt * inv_ww;
+            float d_ww = div_ww ? (-dot(d_wpt, wpt) * inv_ww) : 0.0f;
+            d_p_sh.x = d_wxyz.x * model_mat[0] + d_wxyz.y * model_mat[4] + d_wxyz.z * model_mat[8]  + d_ww * model_mat[12];
+            d_p_sh.y = d_wxyz.x * model_mat[1] + d_wxyz.y * model_mat[5] + d_wxyz.z * model_mat[9]  + d_ww * model_mat[13];
+            d_p_sh.z = d_wxyz.x * model_mat[2] + d_wxyz.y * model_mat[6] + d_wxyz.z * model_mat[10] + d_ww * model_mat[14];
+        } else {
+            d_p_sh = d_wpt;
+        }
+    }
+
+    // 4. EWA Jacobian & 2D covariance forward + backward
+    float3 w_row0 = float3(eff_view[0], eff_view[1], eff_view[2]);
+    float3 w_row1 = float3(eff_view[4], eff_view[5], eff_view[6]);
+    float3 w_row2 = float3(eff_view[8], eff_view[9], eff_view[10]);
+
+    float3 jw0, jw1;
+    float p00 = 1.0f, p11 = 1.0f, fx = 0.0f, fy = 0.0f;
+    float d_depth = 1.0f, inv_d = 1.0f, inv_d2 = 1.0f;
+    float ux = 0.0f, uy = 0.0f, tx_c = 0.0f, ty_c = 0.0f;
+    float cx_lo = 0.0f, cx_hi = 0.0f, cy_lo = 0.0f, cy_hi = 0.0f;
+
+    if (is_ortho != 0) {
+        jw0 = (hw * proj[0]) * w_row0;
+        jw1 = (-hh * proj[5]) * w_row1;
+    } else {
+        p00 = max(proj[0], 1e-6f);
+        p11 = max(proj[5], 1e-6f);
+        fx = hw * p00;
+        fy = hh * p11;
+        float lim_x = 1.3f / p00;
+        float lim_y = 1.3f / p11;
+        cx_lo = proj[2] / p00 - lim_x;
+        cx_hi = proj[2] / p00 + lim_x;
+        cy_lo = proj[6] / p11 - lim_y;
+        cy_hi = proj[6] / p11 + lim_y;
+
+        d_depth = max(-zv, near_val);
+        inv_d = 1.0f / d_depth;
+        inv_d2 = inv_d * inv_d;
+        ux = xv * inv_d;
+        uy = yv * inv_d;
+        tx_c = clamp(ux, cx_lo, cx_hi);
+        ty_c = clamp(uy, cy_lo, cy_hi);
+        float tx = tx_c * d_depth;
+        float ty = ty_c * d_depth;
+
+        jw0 = (fx * inv_d) * w_row0 + (fx * tx * inv_d2) * w_row2;
+        jw1 = (-fy * inv_d) * w_row1 + (-fy * ty * inv_d2) * w_row2;
+    }
+
+    float3 ls = float3(log_scales[b3 + 0], log_scales[b3 + 1], log_scales[b3 + 2]);
+    float3 raw_s = exp(ls) * scale_modifier;
+    float3 s = clamp(raw_s, 1e-4f, 5.0f);
+
+    float4 q_raw = quats[gid];
+    float q_norm = length(q_raw);
+    float q_len = max(q_norm, 1e-8f);
+    float qw = q_raw.x / q_len;
+    float qx = q_raw.y / q_len;
+    float qy = q_raw.z / q_len;
+    float qz = q_raw.w / q_len;
+
+    float3 R0 = float3(1.0f - 2.0f * (qy * qy + qz * qz), 2.0f * (qx * qy + qw * qz), 2.0f * (qx * qz - qw * qy));
+    float3 R1 = float3(2.0f * (qx * qy - qw * qz), 1.0f - 2.0f * (qx * qx + qz * qz), 2.0f * (qy * qz + qw * qx));
+    float3 R2 = float3(2.0f * (qx * qz + qw * qy), 2.0f * (qy * qz - qw * qx), 1.0f - 2.0f * (qx * qx + qy * qy));
+
+    float3 r_col0 = R0 * s.x;
+    float3 r_col1 = R1 * s.y;
+    float3 r_col2 = R2 * s.z;
+
+    float u0 = dot(jw0, r_col0);
+    float u1 = dot(jw0, r_col1);
+    float u2 = dot(jw0, r_col2);
+    float v0 = dot(jw1, r_col0);
+    float v1 = dot(jw1, r_col1);
+    float v2 = dot(jw1, r_col2);
+
+    float cov_xx = (u0 * u0 + u1 * u1 + u2 * u2) + low_pass_eps;
+    float cov_xy = (u0 * v0 + u1 * v1 + u2 * v2);
+    float cov_yy = (v0 * v0 + v1 * v1 + v2 * v2) + low_pass_eps;
+
+    float det_raw = cov_xx * cov_yy - cov_xy * cov_xy;
+    float det = max(det_raw, 1e-6f);
+    float inv_det = 1.0f / det;
+
+    float d_inv_det = d_cxx * cov_yy - d_cxy * cov_xy + d_cyy * cov_xx;
+    float d_det = (det_raw > 1e-6f) ? (-d_inv_det * inv_det * inv_det) : 0.0f;
+    float d_cov_xx = d_cyy * inv_det + d_det * cov_yy;
+    float d_cov_yy = d_cxx * inv_det + d_det * cov_xx;
+    float d_cov_xy = -d_cxy * inv_det - 2.0f * d_det * cov_xy;
+
+    float d_u0 = 2.0f * d_cov_xx * u0 + d_cov_xy * v0;
+    float d_u1 = 2.0f * d_cov_xx * u1 + d_cov_xy * v1;
+    float d_u2 = 2.0f * d_cov_xx * u2 + d_cov_xy * v2;
+    float d_v0 = 2.0f * d_cov_yy * v0 + d_cov_xy * u0;
+    float d_v1 = 2.0f * d_cov_yy * v1 + d_cov_xy * u1;
+    float d_v2 = 2.0f * d_cov_yy * v2 + d_cov_xy * u2;
+
+    float3 d_jw0 = d_u0 * r_col0 + d_u1 * r_col1 + d_u2 * r_col2;
+    float3 d_jw1 = d_v0 * r_col0 + d_v1 * r_col1 + d_v2 * r_col2;
+
+    float3 d_r_col0 = d_u0 * jw0 + d_v0 * jw1;
+    float3 d_r_col1 = d_u1 * jw0 + d_v1 * jw1;
+    float3 d_r_col2 = d_u2 * jw0 + d_v2 * jw1;
+
+    // Scales backward
+    float3 d_s = float3(dot(d_r_col0, R0), dot(d_r_col1, R1), dot(d_r_col2, R2));
+    d_log_scales[b3 + 0] = (raw_s.x > 1e-4f && raw_s.x < 5.0f) ? (d_s.x * raw_s.x) : 0.0f;
+    d_log_scales[b3 + 1] = (raw_s.y > 1e-4f && raw_s.y < 5.0f) ? (d_s.y * raw_s.y) : 0.0f;
+    d_log_scales[b3 + 2] = (raw_s.z > 1e-4f && raw_s.z < 5.0f) ? (d_s.z * raw_s.z) : 0.0f;
+
+    // Quaternion backward
+    float3 dR0 = d_r_col0 * s.x;
+    float3 dR1 = d_r_col1 * s.y;
+    float3 dR2 = d_r_col2 * s.z;
+    float d_qw = 2.0f * (dR0.y * qz - dR0.z * qy - dR1.x * qz + dR1.z * qx + dR2.x * qy - dR2.y * qx);
+    float d_qx = 2.0f * (dR0.y * qy + dR0.z * qz + dR1.x * qy - 2.0f * dR1.y * qx + dR1.z * qw + dR2.x * qz - dR2.y * qw - 2.0f * dR2.z * qx);
+    float d_qy = 2.0f * (-2.0f * dR0.x * qy + dR0.y * qx - dR0.z * qw + dR1.x * qx + dR1.z * qz + dR2.x * qw + dR2.y * qz - 2.0f * dR2.z * qy);
+    float d_qz = 2.0f * (-2.0f * dR0.x * qz + dR0.y * qw + dR0.z * qx - dR1.x * qw - 2.0f * dR1.y * qz + dR1.z * qy + dR2.x * qx + dR2.y * qy);
+    float4 dq_u = float4(d_qw, d_qx, d_qy, d_qz);
+    float4 q_u = float4(qw, qx, qy, qz);
+    d_quats[gid] = (q_norm >= 1e-8f) ? ((dq_u - dot(dq_u, q_u) * q_u) / q_norm) : (dq_u / 1e-8f);
+
+    // 5. View-space (xv, yv, zv) backward from EWA Jacobian + screen projection
+    float d_xv = 0.0f;
+    float d_yv = 0.0f;
+    float d_zv = 0.0f;
+
+    if (is_ortho == 0) {
+        float g00 = dot(d_jw0, w_row0);
+        float g02 = dot(d_jw0, w_row2);
+        float g11 = dot(d_jw1, w_row1);
+        float g12 = dot(d_jw1, w_row2);
+
+        float d_tx_c = g02 * (fx * inv_d);
+        float d_ty_c = g12 * (-fy * inv_d);
+        float d_inv_d = g00 * fx + g02 * (fx * tx_c) + g11 * (-fy) + g12 * (-fy * ty_c);
+
+        if (ux > cx_lo && ux < cx_hi) {
+            d_xv += d_tx_c * inv_d;
+            d_inv_d += d_tx_c * xv;
+        }
+        if (uy > cy_lo && uy < cy_hi) {
+            d_yv += d_ty_c * inv_d;
+            d_inv_d += d_ty_c * yv;
+        }
+        float d_d = -d_inv_d * inv_d2;
+        if (-zv > near_val) {
+            d_zv += -d_d;
+        }
+    }
+
+    float d_ndc_x = d_sx * hw;
+    float d_ndc_y = -d_sy * hh;
+    float d_xc = d_ndc_x * inv_wc;
+    float d_yc = d_ndc_y * inv_wc;
+    float d_zc = d_z_ndc * inv_wc;
+    float d_wc = (is_ortho == 0 && wc_raw > 1e-7f)
+        ? (-(d_ndc_x * ndc_x + d_ndc_y * ndc_y + d_z_ndc * z_ndc) * inv_wc)
+        : 0.0f;
+
+    d_xv += d_xc * proj[0] + d_yc * proj[4] + d_zc * proj[8]  + d_wc * proj[12];
+    d_yv += d_xc * proj[1] + d_yc * proj[5] + d_zc * proj[9]  + d_wc * proj[13];
+    d_zv += d_xc * proj[2] + d_yc * proj[6] + d_zc * proj[10] + d_wc * proj[14];
+
+    float d_xv_r = d_xv * inv_wv;
+    float d_yv_r = d_yv * inv_wv;
+    float d_zv_r = d_zv * inv_wv;
+    float d_wv_r = div_wv ? (-(d_xv * xv + d_yv * yv + d_zv * zv) * inv_wv) : 0.0f;
+
+    float d_px = d_xv_r * eff_view[0] + d_yv_r * eff_view[4] + d_zv_r * eff_view[8]  + d_wv_r * eff_view[12] + d_p_sh.x;
+    float d_py = d_xv_r * eff_view[1] + d_yv_r * eff_view[5] + d_zv_r * eff_view[9]  + d_wv_r * eff_view[13] + d_p_sh.y;
+    float d_pz = d_xv_r * eff_view[2] + d_yv_r * eff_view[6] + d_zv_r * eff_view[10] + d_wv_r * eff_view[14] + d_p_sh.z;
+
+    d_means3d[b3 + 0] = d_px;
+    d_means3d[b3 + 1] = d_py;
+    d_means3d[b3 + 2] = d_pz;
+}
+
+#define DEFINE_PROJECT_BWD_KERNEL(NAME, COL_T)                                              \
+kernel void NAME(                                                                            \
+    device const float*   means3d           [[buffer(0)]],                                   \
+    device const float*   log_scales        [[buffer(1)]],                                   \
+    device const float4*  quats             [[buffer(2)]],                                   \
+    device const float*   logit_opacities   [[buffer(3)]],                                   \
+    device const COL_T*   colors            [[buffer(4)]],                                   \
+    device const float*   eff_view          [[buffer(5)]],                                   \
+    device const float*   proj              [[buffer(6)]],                                   \
+    device const float*   model_mat         [[buffer(7)]],                                   \
+    device const float*   cam_eye           [[buffer(8)]],                                   \
+    device const float*   depth_keys        [[buffer(9)]],                                   \
+    device const float4*  d_splat_a         [[buffer(10)]],                                  \
+    device const float4*  d_splat_b         [[buffer(11)]],                                  \
+    device const float4*  d_splat_rgb       [[buffer(12)]],                                  \
+    device float*         d_means3d         [[buffer(13)]],                                  \
+    device float*         d_log_scales      [[buffer(14)]],                                  \
+    device float4*        d_quats           [[buffer(15)]],                                  \
+    device float*         d_logit_opacities [[buffer(16)]],                                  \
+    device COL_T*         d_colors          [[buffer(17)]],                                  \
+    constant const long*  pi                [[buffer(18)]],                                  \
+    constant const float* pf                [[buffer(19)]],                                  \
+    uint                  gid               [[thread_position_in_grid]]                      \
+) {                                                                                          \
+    project_splats_backward_impl<COL_T>(                                                     \
+        means3d, log_scales, quats, logit_opacities, colors,                                 \
+        eff_view, proj, model_mat, cam_eye, depth_keys,                                      \
+        d_splat_a, d_splat_b, d_splat_rgb,                                                   \
+        d_means3d, d_log_scales, d_quats, d_logit_opacities, d_colors,                       \
+        pi, pf, gid                                                                          \
+    );                                                                                       \
+}
+
+DEFINE_PROJECT_BWD_KERNEL(project_splats_backward_msl,      float)
+DEFINE_PROJECT_BWD_KERNEL(project_splats_backward_f16c_msl, half)
 
 kernel void count_tile_chunks_msl(
     device const long*   depth_order       [[buffer(0)]],
@@ -1372,7 +1968,7 @@ kernel void scatter_tile_chunks_msl(
 
             for (int ty = ty0; ty <= ty1; ++ty) {
                 int row_base = ty * num_tx;
-                int first_rem = (row_base + tx0) & 31;
+                int first_rem = (tx0 + ty * 13) & 31;
                 int delta = (lane - first_rem) & 31;
                 for (int tx = tx0 + delta; tx <= tx1; tx += 32) {
                     int idx = (row_base + tx) * num_chunks + g;
@@ -1389,52 +1985,69 @@ kernel void scatter_tile_chunks_msl(
     }
 }
 
-kernel void composite_splat_tiles_msl(
-    device const int*    tile_splat_list    [[buffer(0)]],
-    device const int*    incl_offsets       [[buffer(1)]],
-    device const float4* splat_a            [[buffer(2)]],
-    device const float4* splat_b            [[buffer(3)]],
-    device const float4* splat_rgb          [[buffer(4)]],
-    device const float4* fb_color           [[buffer(5)]],
-    device const float*  fb_depth           [[buffer(6)]],
-    device float4*       out_color          [[buffer(7)]],
-    device float*        out_depth          [[buffer(8)]],
-    constant int&        width              [[buffer(9)]],
-    constant int&        height             [[buffer(10)]],
-    constant int&        num_tx             [[buffer(11)]],
-    constant int&        num_chunks         [[buffer(12)]],
-    constant int&        max_pairs          [[buffer(13)]],
-    constant int&        depth_test         [[buffer(14)]],
-    constant int&        write_depth        [[buffer(15)]],
-    constant float&      depth_alpha_thresh [[buffer(16)]],
-    uint2                gid                [[thread_position_in_grid]],
-    uint2                tid                [[thread_position_in_threadgroup]],
-    uint2                tgid               [[threadgroup_position_in_grid]]
+template<int TILE_SIZE, bool SAVE_GRAD_STATE, typename RgbT>
+inline void composite_splat_tiles_impl(
+    device const int*    tile_splat_list,
+    device const int*    incl_or_ends,
+    device const float4* splat_a,
+    device const float4* splat_b,
+    device const RgbT*   splat_rgb,
+    device const float4* fb_color,
+    device const float*  fb_depth,
+    device float4*       out_color,
+    device float*        out_depth,
+    device float*        out_final_T,
+    device int*          out_last_contrib,
+    int                  width,
+    int                  height,
+    int                  num_tx,
+    int                  num_chunks,
+    int                  max_pairs,
+    int                  depth_test,
+    int                  write_depth,
+    float                depth_alpha_thresh,
+    uint2                gid,
+    uint2                tid,
+    uint2                tgid,
+    uint                 simd_lane,
+    uint                 simd_gid,
+    uint                 num_simds,
+    threadgroup atomic_uint* tg_alive,
+    threadgroup float*       tg_simd_max,
+    threadgroup float*       tg_stop_depth,
+    threadgroup float4*      shared_a,
+    threadgroup float4*      shared_b,
+    threadgroup RgbT*        shared_rgb
 ) {
-    threadgroup atomic_uint tg_alive;
-    threadgroup float       tg_depth_buf[256];
-    threadgroup float       tg_stop_depth;
-    threadgroup float4      shared_a[256];
-    threadgroup float4      shared_b[256];
-    threadgroup float4      shared_rgb[256];
-
-    uint tid_linear = tid.y * 16u + tid.x;
+    constexpr uint BATCH = uint(TILE_SIZE * TILE_SIZE);
+    uint tid_linear = tid.y * uint(TILE_SIZE) + tid.x;
     int px_i = int(gid.x);
     int py_i = int(gid.y);
     bool in_bounds = (px_i < width) && (py_i < height);
     int pix = py_i * width + px_i;
 
     int tile_id = int(tgid.y) * num_tx + int(tgid.x);
-    int raw_start = (tile_id == 0) ? 0 : incl_offsets[tile_id * num_chunks - 1];
-    int raw_end   = incl_offsets[(tile_id + 1) * num_chunks - 1];
-    int t_start   = clamp(raw_start, 0, max_pairs);
-    int t_end     = clamp(raw_end, t_start, max_pairs);
+    int raw_start;
+    int raw_end;
+    if (SAVE_GRAD_STATE) {
+        raw_start = (tile_id == 0) ? 0 : incl_or_ends[tile_id - 1];
+        raw_end   = incl_or_ends[tile_id];
+    } else {
+        raw_start = (tile_id == 0) ? 0 : incl_or_ends[tile_id * num_chunks - 1];
+        raw_end   = incl_or_ends[(tile_id + 1) * num_chunks - 1];
+    }
+    int t_start = clamp(raw_start, 0, max_pairs);
+    int t_end   = clamp(raw_end, t_start, max_pairs);
 
     if (t_start == t_end) {
         if (in_bounds) {
             out_color[pix] = fb_color[pix];
             if (write_depth != 0) {
                 out_depth[pix] = fb_depth[pix];
+            }
+            if (SAVE_GRAD_STATE) {
+                out_final_T[pix] = 1.0f;
+                out_last_contrib[pix] = -1;
             }
         }
         return;
@@ -1447,42 +2060,38 @@ kernel void composite_splat_tiles_msl(
     float stop_depth = 1.0f;
 
     if (depth_test != 0) {
-        tg_depth_buf[tid_linear] = in_bounds ? fb_d : 0.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid_linear < 16u) {
-            uint rbase = tid_linear * 16u;
-            float rmax = tg_depth_buf[rbase];
-            for (uint j = 1u; j < 16u; ++j) {
-                rmax = max(rmax, tg_depth_buf[rbase + j]);
-            }
-            tg_depth_buf[tid_linear] = rmax;
+        float lane_max = simd_max(in_bounds ? fb_d : 0.0f);
+        if (simd_lane == 0u) {
+            tg_simd_max[simd_gid] = lane_max;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid_linear == 0u) {
-            float tmax = tg_depth_buf[0];
-            for (uint r = 1u; r < 16u; ++r) {
-                tmax = max(tmax, tg_depth_buf[r]);
+            float tmax = tg_simd_max[0];
+            for (uint s = 1u; s < num_simds; ++s) {
+                tmax = max(tmax, tg_simd_max[s]);
             }
-            tg_stop_depth = min(tmax, 1.0f);
+            *tg_stop_depth = min(tmax, 1.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        stop_depth = tg_stop_depth;
+        stop_depth = *tg_stop_depth;
     }
 
+    constexpr float T_STOP = SAVE_GRAD_STATE ? 1e-4f : 1e-5f;
     float3 acc_rgb = float3(0.0f);
     float acc_depth = 0.0f;
     float T = 1.0f;
+    int my_last = -1;
 
-    for (int base = t_start; base < t_end; base += 256) {
-        uint batch_count = uint(min(256, t_end - base));
+    for (int base = t_start; base < t_end; base += int(BATCH)) {
+        uint batch_count = uint(min(int(BATCH), t_end - base));
         if (tid_linear < batch_count) {
             uint sid = uint(tile_splat_list[base + int(tid_linear)]);
             shared_a[tid_linear]   = splat_a[sid];
             shared_b[tid_linear]   = splat_b[sid];
             shared_rgb[tid_linear] = splat_rgb[sid];
         }
-        if (base + 256 < t_end && tid_linear == 0u) {
-            atomic_store_explicit(&tg_alive, 0u, memory_order_relaxed);
+        if (base + int(BATCH) < t_end && tid_linear == 0u) {
+            atomic_store_explicit(tg_alive, 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1490,7 +2099,7 @@ kernel void composite_splat_tiles_msl(
             break;
         }
 
-        if (in_bounds && T > 1e-5f) {
+        if (in_bounds && T > T_STOP) {
             for (uint k = 0u; k < batch_count; ++k) {
                 float4 sb = shared_b[k];
                 if (depth_test == 0 || sb.z <= fb_d) {
@@ -1502,15 +2111,19 @@ kernel void composite_splat_tiles_msl(
                         float power = min(raw_power, 0.0f);
                         float alpha = clamp(sb.y * exp(power), 0.0f, 1.0f - 1e-6f);
                         float w = T * alpha;
-                        acc_rgb += w * shared_rgb[k].xyz;
+                        acc_rgb += w * float3(shared_rgb[k].xyz);
                         if (write_depth == 2) {
                             acc_depth += w * sb.z;
                         }
-                        T *= (1.0f - alpha);
+                        float one_m_a = 1.0f - alpha;
+                        T *= one_m_a;
+                        if (SAVE_GRAD_STATE) {
+                            my_last = base + int(k);
+                        }
                         if (write_depth == 1 && alpha >= depth_alpha_thresh) {
                             cur_out_d = min(cur_out_d, sb.z);
                         }
-                        if (T <= 1e-5f) {
+                        if (T <= T_STOP) {
                             break;
                         }
                     }
@@ -1518,12 +2131,13 @@ kernel void composite_splat_tiles_msl(
             }
         }
 
-        if (base + 256 < t_end) {
-            if (in_bounds && T > 1e-4f) {
-                atomic_store_explicit(&tg_alive, 1u, memory_order_relaxed);
+        if (base + int(BATCH) < t_end) {
+            bool any_lane_alive = simd_any(in_bounds && T > 1e-4f);
+            if (simd_lane == 0u && any_lane_alive) {
+                atomic_store_explicit(tg_alive, 1u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (atomic_load_explicit(&tg_alive, memory_order_relaxed) == 0u) {
+            if (atomic_load_explicit(tg_alive, memory_order_relaxed) == 0u) {
                 break;
             }
         } else {
@@ -1541,8 +2155,348 @@ kernel void composite_splat_tiles_msl(
         } else if (write_depth == 2) {
             out_depth[pix] = acc_depth + T * fb_d;
         }
+        if (SAVE_GRAD_STATE) {
+            out_final_T[pix] = T;
+            out_last_contrib[pix] = my_last;
+        }
     }
 }
+
+#define DEFINE_COMPOSITE_INF_KERNEL(NAME, TS, BATCH_N, RGB_T)                               \
+kernel void NAME(                                                                            \
+    device const int*    tile_splat_list    [[buffer(0)]],                                   \
+    device const int*    incl_offsets       [[buffer(1)]],                                   \
+    device const float4* splat_a            [[buffer(2)]],                                   \
+    device const float4* splat_b            [[buffer(3)]],                                   \
+    device const RGB_T*  splat_rgb          [[buffer(4)]],                                   \
+    device const float4* fb_color           [[buffer(5)]],                                   \
+    device const float*  fb_depth           [[buffer(6)]],                                   \
+    device float4*       out_color          [[buffer(7)]],                                   \
+    device float*        out_depth          [[buffer(8)]],                                   \
+    constant int&        width              [[buffer(9)]],                                   \
+    constant int&        height             [[buffer(10)]],                                  \
+    constant int&        num_tx             [[buffer(11)]],                                  \
+    constant int&        num_chunks         [[buffer(12)]],                                  \
+    constant int&        max_pairs          [[buffer(13)]],                                  \
+    constant int&        depth_test         [[buffer(14)]],                                  \
+    constant int&        write_depth        [[buffer(15)]],                                  \
+    constant float&      depth_alpha_thresh [[buffer(16)]],                                  \
+    uint2                gid                [[thread_position_in_grid]],                     \
+    uint2                tid                [[thread_position_in_threadgroup]],              \
+    uint2                tgid               [[threadgroup_position_in_grid]],                \
+    uint                 simd_lane          [[thread_index_in_simdgroup]],                   \
+    uint                 simd_gid           [[simdgroup_index_in_threadgroup]],              \
+    uint                 num_simds          [[simdgroups_per_threadgroup]]                   \
+) {                                                                                          \
+    threadgroup atomic_uint tg_alive;                                                        \
+    threadgroup float       tg_simd_max[16];                                                 \
+    threadgroup float       tg_stop_depth;                                                   \
+    threadgroup float4      shared_a[BATCH_N];                                               \
+    threadgroup float4      shared_b[BATCH_N];                                               \
+    threadgroup RGB_T       shared_rgb[BATCH_N];                                             \
+    composite_splat_tiles_impl<TS, false, RGB_T>(                                            \
+        tile_splat_list, incl_offsets, splat_a, splat_b, splat_rgb,                          \
+        fb_color, fb_depth, out_color, out_depth, nullptr, nullptr,                          \
+        width, height, num_tx, num_chunks, max_pairs, depth_test, write_depth,               \
+        depth_alpha_thresh, gid, tid, tgid, simd_lane, simd_gid, num_simds,                  \
+        &tg_alive, tg_simd_max, &tg_stop_depth, shared_a, shared_b, shared_rgb               \
+    );                                                                                       \
+}
+
+#define DEFINE_COMPOSITE_FWD_GRAD_KERNEL(NAME, TS, BATCH_N, RGB_T)                          \
+kernel void NAME(                                                                            \
+    device const int*     tile_splat_list  [[buffer(0)]],                                    \
+    device const int*     tile_ends        [[buffer(1)]],                                    \
+    device const float4*  splat_a          [[buffer(2)]],                                    \
+    device const float4*  splat_b          [[buffer(3)]],                                    \
+    device const RGB_T*   splat_rgb        [[buffer(4)]],                                    \
+    device const float4*  fb_color         [[buffer(5)]],                                    \
+    device const float*   fb_depth         [[buffer(6)]],                                    \
+    device float4*        out_color        [[buffer(7)]],                                    \
+    device float*         out_depth        [[buffer(8)]],                                    \
+    device float*         out_final_T      [[buffer(9)]],                                    \
+    device int*           out_last_contrib [[buffer(10)]],                                   \
+    constant const long*  pi               [[buffer(11)]],                                   \
+    constant const float* pf               [[buffer(12)]],                                   \
+    uint2                 gid              [[thread_position_in_grid]],                      \
+    uint2                 tid              [[thread_position_in_threadgroup]],               \
+    uint2                 tgid             [[threadgroup_position_in_grid]],                 \
+    uint                  simd_lane        [[thread_index_in_simdgroup]],                    \
+    uint                  simd_gid         [[simdgroup_index_in_threadgroup]],               \
+    uint                  num_simds        [[simdgroups_per_threadgroup]]                    \
+) {                                                                                          \
+    threadgroup atomic_uint tg_alive;                                                        \
+    threadgroup float       tg_simd_max[16];                                                 \
+    threadgroup float       tg_stop_depth;                                                   \
+    threadgroup float4      shared_a[BATCH_N];                                               \
+    threadgroup float4      shared_b[BATCH_N];                                               \
+    threadgroup RGB_T       shared_rgb[BATCH_N];                                             \
+    composite_splat_tiles_impl<TS, true, RGB_T>(                                             \
+        tile_splat_list, tile_ends, splat_a, splat_b, splat_rgb,                             \
+        fb_color, fb_depth, out_color, out_depth, out_final_T, out_last_contrib,             \
+        int(pi[0]), int(pi[1]), int(pi[2]), 1, int(pi[3]), int(pi[4]), int(pi[5]), pf[0],    \
+        gid, tid, tgid, simd_lane, simd_gid, num_simds,                                      \
+        &tg_alive, tg_simd_max, &tg_stop_depth, shared_a, shared_b, shared_rgb               \
+    );                                                                                       \
+}
+
+DEFINE_COMPOSITE_INF_KERNEL(composite_splat_tiles_msl,           16, 256, float4)
+DEFINE_COMPOSITE_INF_KERNEL(composite_splat_tiles_8_msl,          8,  64, float4)
+DEFINE_COMPOSITE_INF_KERNEL(composite_splat_tiles_fp16_16_msl,   16, 256, half4)
+DEFINE_COMPOSITE_INF_KERNEL(composite_splat_tiles_fp16_8_msl,     8,  64, half4)
+
+DEFINE_COMPOSITE_FWD_GRAD_KERNEL(composite_splat_fwd_grad_16_msl,      16, 256, float4)
+DEFINE_COMPOSITE_FWD_GRAD_KERNEL(composite_splat_fwd_grad_8_msl,        8,  64, float4)
+DEFINE_COMPOSITE_FWD_GRAD_KERNEL(composite_splat_fwd_grad_fp16_16_msl, 16, 256, half4)
+DEFINE_COMPOSITE_FWD_GRAD_KERNEL(composite_splat_fwd_grad_fp16_8_msl,   8,  64, half4)
+
+template<int TILE_SIZE, typename RgbT>
+inline void composite_splat_bwd_impl(
+    device const int*     tile_splat_list,
+    device const int*     tile_ends,
+    device const float4*  splat_a,
+    device const float4*  splat_b,
+    device const RgbT*    splat_rgb,
+    device const float4*  fb_color,
+    device const float*   fb_depth,
+    device const float*   final_T_buf,
+    device const int*     last_contrib_buf,
+    device const float4*  grad_out_color,
+    device const float*   grad_out_depth,
+    device atomic_float*  d_splat_a,
+    device atomic_float*  d_splat_b,
+    device atomic_float*  d_splat_rgb,
+    device float4*        grad_fb_color,
+    device float*         grad_fb_depth,
+    constant const long*  pi,
+    uint2                 gid,
+    uint2                 tid,
+    uint2                 tgid,
+    uint                  simd_lane,
+    uint                  simd_gid,
+    uint                  num_simds,
+    threadgroup int*      tg_simd_max,
+    threadgroup int*      tg_max_last,
+    threadgroup int*      shared_sid,
+    threadgroup float4*   shared_a,
+    threadgroup float4*   shared_b,
+    threadgroup RgbT*     shared_rgb
+) {
+    // pi: [0]=W, [1]=H, [2]=num_tx, [3]=max_pairs, [4]=depth_test,
+    //     [5]=has_grad_c, [6]=has_grad_d, [7]=need_fb_c_grad, [8]=need_fb_d_grad
+    constexpr uint BATCH = uint(TILE_SIZE * TILE_SIZE);
+    int width          = int(pi[0]);
+    int height         = int(pi[1]);
+    int num_tx         = int(pi[2]);
+    int max_pairs      = int(pi[3]);
+    int depth_test     = int(pi[4]);
+    int has_grad_c     = int(pi[5]);
+    int has_grad_d     = int(pi[6]);
+    int need_fb_c_grad = int(pi[7]);
+    int need_fb_d_grad = int(pi[8]);
+
+    uint tid_linear = tid.y * uint(TILE_SIZE) + tid.x;
+    int px_i = int(gid.x);
+    int py_i = int(gid.y);
+    bool in_bounds = (px_i < width) && (py_i < height);
+    int pix = py_i * width + px_i;
+
+    float T = in_bounds ? final_T_buf[pix] : 1.0f;
+    int my_last = in_bounds ? last_contrib_buf[pix] : -1;
+    float4 g_col = (in_bounds && has_grad_c != 0) ? grad_out_color[pix] : float4(0.0f);
+    float3 g_rgb = g_col.xyz;
+    float g_a = g_col.w;
+    float g_d = (in_bounds && has_grad_d != 0) ? grad_out_depth[pix] : 0.0f;
+
+    if (in_bounds) {
+        if (need_fb_c_grad != 0) {
+            grad_fb_color[pix] = T * g_col;
+        }
+        if (need_fb_d_grad != 0) {
+            grad_fb_depth[pix] = T * g_d;
+        }
+    }
+
+    int tile_id = int(tgid.y) * num_tx + int(tgid.x);
+    int raw_start = (tile_id == 0) ? 0 : tile_ends[tile_id - 1];
+    int raw_end   = tile_ends[tile_id];
+    int t_start   = clamp(raw_start, 0, max_pairs);
+    int t_end     = clamp(raw_end, t_start, max_pairs);
+    if (t_start == t_end) {
+        return;
+    }
+
+    int lane_max = simd_max(my_last);
+    if (simd_lane == 0u) {
+        tg_simd_max[simd_gid] = lane_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid_linear == 0u) {
+        int tmax = tg_simd_max[0];
+        for (uint s = 1u; s < num_simds; ++s) {
+            tmax = max(tmax, tg_simd_max[s]);
+        }
+        *tg_max_last = min(tmax, t_end - 1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int max_last = *tg_max_last;
+    if (max_last < t_start) {
+        return;
+    }
+
+    float px = float(px_i) + 0.5f;
+    float py = float(py_i) + 0.5f;
+    float4 bg = in_bounds ? fb_color[pix] : float4(0.0f);
+    float fb_d = in_bounds ? fb_depth[pix] : 1.0f;
+
+    float3 accum_rgb = bg.xyz;
+    float accum_a = bg.w;
+    float accum_d = fb_d;
+
+    for (int batch_end = max_last + 1; batch_end > t_start; batch_end -= int(BATCH)) {
+        int batch_start = max(t_start, batch_end - int(BATCH));
+        int batch_len = batch_end - batch_start;
+        if (int(tid_linear) < batch_len) {
+            int sid = tile_splat_list[batch_start + int(tid_linear)];
+            shared_sid[tid_linear] = sid;
+            shared_a[tid_linear]   = splat_a[sid];
+            shared_b[tid_linear]   = splat_b[sid];
+            shared_rgb[tid_linear] = splat_rgb[sid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int k = batch_len - 1; k >= 0; --k) {
+            int global_j = batch_start + k;
+            float4 sa = shared_a[k];
+            float4 sb = shared_b[k];
+            float dx = px - sa.x;
+            float dy = py - sa.y;
+            float raw_power = -0.5f * (sa.z * (dx * dx) + 2.0f * sa.w * (dx * dy) + sb.x * (dy * dy));
+            bool hit = in_bounds && (global_j <= my_last) && (depth_test == 0 || sb.z <= fb_d) && (raw_power >= -9.0f);
+
+            float d_sx = 0.0f, d_sy = 0.0f, d_cxx = 0.0f, d_cxy = 0.0f;
+            float d_cyy = 0.0f, d_opac = 0.0f, d_z = 0.0f;
+            float d_r = 0.0f, d_g = 0.0f, d_b = 0.0f;
+
+            if (hit) {
+                float power = min(raw_power, 0.0f);
+                float G = exp(power);
+                float raw_alpha = sb.y * G;
+                float alpha = clamp(raw_alpha, 0.0f, 1.0f - 1e-6f);
+                float one_m_a = 1.0f - alpha;
+                T = T / one_m_a;
+
+                float w = T * alpha;
+                float3 sc = float3(shared_rgb[k].xyz);
+                d_r = w * g_rgb.x;
+                d_g = w * g_rgb.y;
+                d_b = w * g_rgb.z;
+                if (has_grad_d != 0) {
+                    d_z = w * g_d;
+                }
+
+                float d_alpha = T * (
+                    dot(g_rgb, sc - accum_rgb)
+                    + g_a * (1.0f - accum_a)
+                    + ((has_grad_d != 0) ? (g_d * (sb.z - accum_d)) : 0.0f)
+                );
+
+                accum_rgb = alpha * sc + one_m_a * accum_rgb;
+                accum_a   = alpha + one_m_a * accum_a;
+                if (has_grad_d != 0) {
+                    accum_d = alpha * sb.z + one_m_a * accum_d;
+                }
+
+                bool alpha_active = (raw_alpha > 0.0f) && (raw_alpha < (1.0f - 1e-6f));
+                float d_raw_alpha = alpha_active ? d_alpha : 0.0f;
+                d_opac = d_raw_alpha * G;
+                float d_power = (raw_power <= 0.0f) ? (d_raw_alpha * alpha) : 0.0f;
+                d_sx  = d_power * (sa.z * dx + sa.w * dy);
+                d_sy  = d_power * (sa.w * dx + sb.x * dy);
+                d_cxx = -0.5f * d_power * dx * dx;
+                d_cxy = -d_power * dx * dy;
+                d_cyy = -0.5f * d_power * dy * dy;
+            }
+
+            if (simd_any(hit)) {
+                float s_sx   = simd_sum(d_sx);
+                float s_sy   = simd_sum(d_sy);
+                float s_cxx  = simd_sum(d_cxx);
+                float s_cxy  = simd_sum(d_cxy);
+                float s_cyy  = simd_sum(d_cyy);
+                float s_opac = simd_sum(d_opac);
+                float s_r    = simd_sum(d_r);
+                float s_g    = simd_sum(d_g);
+                float s_b    = simd_sum(d_b);
+                float s_z    = (has_grad_d != 0) ? simd_sum(d_z) : 0.0f;
+                if (simd_lane == 0u) {
+                    long b4 = long(shared_sid[k]) * 4;
+                    if (s_sx   != 0.0f) atomic_fetch_add_explicit(&d_splat_a[b4 + 0], s_sx,   memory_order_relaxed);
+                    if (s_sy   != 0.0f) atomic_fetch_add_explicit(&d_splat_a[b4 + 1], s_sy,   memory_order_relaxed);
+                    if (s_cxx  != 0.0f) atomic_fetch_add_explicit(&d_splat_a[b4 + 2], s_cxx,  memory_order_relaxed);
+                    if (s_cxy  != 0.0f) atomic_fetch_add_explicit(&d_splat_a[b4 + 3], s_cxy,  memory_order_relaxed);
+                    if (s_cyy  != 0.0f) atomic_fetch_add_explicit(&d_splat_b[b4 + 0], s_cyy,  memory_order_relaxed);
+                    if (s_opac != 0.0f) atomic_fetch_add_explicit(&d_splat_b[b4 + 1], s_opac, memory_order_relaxed);
+                    if (has_grad_d != 0 && s_z != 0.0f) {
+                        atomic_fetch_add_explicit(&d_splat_b[b4 + 2], s_z, memory_order_relaxed);
+                    }
+                    if (s_r != 0.0f) atomic_fetch_add_explicit(&d_splat_rgb[b4 + 0], s_r, memory_order_relaxed);
+                    if (s_g != 0.0f) atomic_fetch_add_explicit(&d_splat_rgb[b4 + 1], s_g, memory_order_relaxed);
+                    if (s_b != 0.0f) atomic_fetch_add_explicit(&d_splat_rgb[b4 + 2], s_b, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#define DEFINE_COMPOSITE_BWD_KERNEL(NAME, TS, BATCH_N, RGB_T)                               \
+kernel void NAME(                                                                            \
+    device const int*     tile_splat_list  [[buffer(0)]],                                    \
+    device const int*     tile_ends        [[buffer(1)]],                                    \
+    device const float4*  splat_a          [[buffer(2)]],                                    \
+    device const float4*  splat_b          [[buffer(3)]],                                    \
+    device const RGB_T*   splat_rgb        [[buffer(4)]],                                    \
+    device const float4*  fb_color         [[buffer(5)]],                                    \
+    device const float*   fb_depth         [[buffer(6)]],                                    \
+    device const float*   final_T_buf      [[buffer(7)]],                                    \
+    device const int*     last_contrib_buf [[buffer(8)]],                                    \
+    device const float4*  grad_out_color   [[buffer(9)]],                                    \
+    device const float*   grad_out_depth   [[buffer(10)]],                                   \
+    device atomic_float*  d_splat_a        [[buffer(11)]],                                   \
+    device atomic_float*  d_splat_b        [[buffer(12)]],                                   \
+    device atomic_float*  d_splat_rgb      [[buffer(13)]],                                   \
+    device float4*        grad_fb_color    [[buffer(14)]],                                   \
+    device float*         grad_fb_depth    [[buffer(15)]],                                   \
+    constant const long*  pi               [[buffer(16)]],                                   \
+    uint2                 gid              [[thread_position_in_grid]],                      \
+    uint2                 tid              [[thread_position_in_threadgroup]],               \
+    uint2                 tgid             [[threadgroup_position_in_grid]],                 \
+    uint                  simd_lane        [[thread_index_in_simdgroup]],                    \
+    uint                  simd_gid         [[simdgroup_index_in_threadgroup]],               \
+    uint                  num_simds        [[simdgroups_per_threadgroup]]                    \
+) {                                                                                          \
+    threadgroup int    tg_simd_max[16];                                                      \
+    threadgroup int    tg_max_last;                                                          \
+    threadgroup int    shared_sid[BATCH_N];                                                  \
+    threadgroup float4 shared_a[BATCH_N];                                                    \
+    threadgroup float4 shared_b[BATCH_N];                                                    \
+    threadgroup RGB_T  shared_rgb[BATCH_N];                                                  \
+    composite_splat_bwd_impl<TS, RGB_T>(                                                     \
+        tile_splat_list, tile_ends, splat_a, splat_b, splat_rgb,                             \
+        fb_color, fb_depth, final_T_buf, last_contrib_buf,                                   \
+        grad_out_color, grad_out_depth, d_splat_a, d_splat_b, d_splat_rgb,                   \
+        grad_fb_color, grad_fb_depth, pi,                                                    \
+        gid, tid, tgid, simd_lane, simd_gid, num_simds,                                      \
+        tg_simd_max, &tg_max_last, shared_sid, shared_a, shared_b, shared_rgb                \
+    );                                                                                       \
+}
+
+DEFINE_COMPOSITE_BWD_KERNEL(composite_splat_bwd_16_msl,      16, 256, float4)
+DEFINE_COMPOSITE_BWD_KERNEL(composite_splat_bwd_8_msl,        8,  64, float4)
+DEFINE_COMPOSITE_BWD_KERNEL(composite_splat_bwd_fp16_16_msl, 16, 256, half4)
+DEFINE_COMPOSITE_BWD_KERNEL(composite_splat_bwd_fp16_8_msl,   8,  64, half4)
 """
 
 
@@ -1566,6 +2520,7 @@ class _SplatMetalScratch:
         self.splat_a: Tensor | None = None
         self.splat_b: Tensor | None = None
         self.splat_rgb: Tensor | None = None
+        self.splat_rgb_f16: Tensor | None = None
         self.dummy_f: Tensor | None = None
         self.tile_chunk_counts: Tensor | None = None
         self.incl_offsets: Tensor | None = None
@@ -1577,7 +2532,9 @@ class _SplatMetalScratch:
         num_tiles: int,
         num_chunks: int,
         device: torch.device,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int]:
+        use_fp16_rgb: bool = False,
+        alloc_pair_buf: bool = True,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None, int]:
         if self.depth_keys is None or self.depth_keys.device != device or self.pt_capacity < num_points:
             cap = max(4096, 1 << (max(num_points, 1) - 1).bit_length())
             self.pt_capacity = cap
@@ -1585,8 +2542,18 @@ class _SplatMetalScratch:
             self.boxes = torch.empty((cap, 4), dtype=torch.int16, device=device)
             self.splat_a = torch.empty((cap, 4), dtype=torch.float32, device=device)
             self.splat_b = torch.empty((cap, 4), dtype=torch.float32, device=device)
-            self.splat_rgb = torch.empty((cap, 4), dtype=torch.float32, device=device)
+            self.splat_rgb = None
+            self.splat_rgb_f16 = None
             self.dummy_f = torch.zeros((16,), dtype=torch.float32, device=device)
+
+        if use_fp16_rgb:
+            if self.splat_rgb_f16 is None or self.splat_rgb_f16.device != device:
+                self.splat_rgb_f16 = torch.empty((self.pt_capacity, 4), dtype=torch.float16, device=device)
+            rgb_buf = self.splat_rgb_f16[:num_points]
+        else:
+            if self.splat_rgb is None or self.splat_rgb.device != device:
+                self.splat_rgb = torch.empty((self.pt_capacity, 4), dtype=torch.float32, device=device)
+            rgb_buf = self.splat_rgb[:num_points]
 
         tc_need = max(1, num_tiles * num_chunks)
         if self.tile_chunk_counts is None or self.tile_chunk_counts.device != device or self.tc_capacity < tc_need:
@@ -1595,35 +2562,58 @@ class _SplatMetalScratch:
             self.tile_chunk_counts = torch.empty((tc_cap,), dtype=torch.int32, device=device)
             self.incl_offsets = torch.empty((tc_cap,), dtype=torch.int32, device=device)
 
-        pair_need = max(524_288, num_points * 64, num_tiles * 512)
-        if self.tile_splat_list is None or self.tile_splat_list.device != device or self.pair_capacity < pair_need:
-            p_cap = 1 << (pair_need - 1).bit_length()
-            self.pair_capacity = p_cap
-            self.tile_splat_list = torch.empty((p_cap,), dtype=torch.int32, device=device)
+        if alloc_pair_buf:
+            pair_need = max(524_288, num_points * 32, num_tiles * 512)
+            if self.tile_splat_list is None or self.tile_splat_list.device != device or self.pair_capacity < pair_need:
+                p_cap = 1 << (pair_need - 1).bit_length()
+                self.pair_capacity = p_cap
+                self.tile_splat_list = torch.empty((p_cap,), dtype=torch.int32, device=device)
 
         assert (
             self.depth_keys is not None
             and self.boxes is not None
             and self.splat_a is not None
             and self.splat_b is not None
-            and self.splat_rgb is not None
             and self.dummy_f is not None
             and self.tile_chunk_counts is not None
             and self.incl_offsets is not None
-            and self.tile_splat_list is not None
         )
         return (
             self.depth_keys[:num_points],
             self.boxes[:num_points],
             self.splat_a[:num_points],
             self.splat_b[:num_points],
-            self.splat_rgb[:num_points],
+            rgb_buf,
             self.dummy_f,
             self.tile_chunk_counts[:tc_need],
             self.incl_offsets[:tc_need],
             self.tile_splat_list,
             self.pair_capacity,
         )
+
+    def ensure_pair_list(self, pair_need: int, device: torch.device) -> tuple[Tensor, int]:
+        need = max(1, int(pair_need))
+        if self.tile_splat_list is None or self.tile_splat_list.device != device or self.pair_capacity < need:
+            p_cap = max(65536, 1 << (need - 1).bit_length())
+            self.pair_capacity = p_cap
+            self.tile_splat_list = torch.empty((p_cap,), dtype=torch.int32, device=device)
+        assert self.tile_splat_list is not None
+        return self.tile_splat_list, self.pair_capacity
+
+    def ensure_tile_chunks(
+        self,
+        num_tiles: int,
+        num_chunks: int,
+        device: torch.device,
+    ) -> tuple[Tensor, Tensor]:
+        tc_need = max(1, num_tiles * num_chunks)
+        if self.tile_chunk_counts is None or self.tile_chunk_counts.device != device or self.tc_capacity < tc_need:
+            tc_cap = max(16384, 1 << (tc_need - 1).bit_length())
+            self.tc_capacity = tc_cap
+            self.tile_chunk_counts = torch.empty((tc_cap,), dtype=torch.int32, device=device)
+            self.incl_offsets = torch.empty((tc_cap,), dtype=torch.int32, device=device)
+        assert self.tile_chunk_counts is not None and self.incl_offsets is not None
+        return self.tile_chunk_counts[:tc_need], self.incl_offsets[:tc_need]
 
     def clear(self) -> None:
         self.pt_capacity = 0
@@ -1634,6 +2624,7 @@ class _SplatMetalScratch:
         self.splat_a = None
         self.splat_b = None
         self.splat_rgb = None
+        self.splat_rgb_f16 = None
         self.dummy_f = None
         self.tile_chunk_counts = None
         self.incl_offsets = None
@@ -1676,6 +2667,23 @@ def _needs_splat_autograd(
     )
 
 
+def _camera_or_model_needs_grad(camera: Camera, model: Tensor | None) -> bool:
+    if not torch.is_grad_enabled():
+        return False
+    fov_y = getattr(camera, "fov_y", None)
+    ortho_ext = getattr(camera, "ortho_extent", None)
+    return bool(
+        camera.view.requires_grad
+        or camera.proj.requires_grad
+        or camera.eye.requires_grad
+        or camera.target.requires_grad
+        or camera.up.requires_grad
+        or (isinstance(fov_y, Tensor) and fov_y.requires_grad)
+        or (isinstance(ortho_ext, Tensor) and ortho_ext.requires_grad)
+        or (model is not None and model.requires_grad)
+    )
+
+
 def _can_use_metal_splat(
     fb: Framebuffer,
     cloud: GaussianCloud,
@@ -1683,19 +2691,501 @@ def _can_use_metal_splat(
     model: Tensor | None,
     tile_size: int,
 ) -> bool:
-    """Return True when the zero-sync MPS Metal 16x16 EWA splatting pipeline can be used safely."""
-    if not (_mk.METAL_ENABLED and fb.device.type == "mps" and cloud.device == fb.device and tile_size == 16):
+    """Return True when the zero-sync MPS Metal EWA splatting inference pipeline can be used safely."""
+    if not (_mk.METAL_ENABLED and fb.device.type == "mps" and cloud.device == fb.device and tile_size in (8, 16)):
         return False
     if _needs_splat_autograd(fb, cloud, camera, model):
         return False
     return True
 
 
-def _forward_metal_splat(
+def _can_use_metal_splat_autograd(
+    fb: Framebuffer,
+    cloud: GaussianCloud,
+    tile_size: int,
+) -> bool:
+    """Return True when the fused Metal forward+backward 3DGS autograd pipeline can be used on MPS."""
+    return bool(
+        _mk.METAL_ENABLED
+        and fb.device.type == "mps"
+        and cloud.device == fb.device
+        and tile_size in (8, 16)
+        and torch.backends.mps.is_available()
+    )
+
+
+class _MetalProjectSplatsFn(torch.autograd.Function):
+    """Fused Metal EWA projection + SH evaluation with exact register-only backward pass (zero atomics)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        means3d: Tensor,
+        log_scales: Tensor,
+        quats: Tensor,
+        logit_opacities: Tensor,
+        colors: Tensor,
+        eff_view: Tensor,
+        proj_c: Tensor,
+        m_c: Tensor,
+        eye_c: Tensor,
+        width: int,
+        height: int,
+        tile_size: int,
+        sh_bases: int,
+        has_model: int,
+        is_ortho: int,
+        near_val: float,
+        low_pass_eps: float,
+        opacity_scale: float,
+        scale_modifier: float,
+        use_fp16_rgb: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        dev = means3d.device
+        n_pts = int(means3d.shape[0])
+        num_tx = (width + tile_size - 1) // tile_size
+        num_ty = (height + tile_size - 1) // tile_size
+
+        means_c = means3d.detach().contiguous()
+        lscales_c = log_scales.detach().contiguous()
+        quats_c = quats.detach().contiguous()
+        lopac_c = logit_opacities.detach().contiguous()
+        colors_c = colors.detach().contiguous()
+        col_f16 = colors_c.dtype == torch.float16
+        rgb_dt = torch.float16 if use_fp16_rgb else torch.float32
+
+        depth_keys = torch.empty((n_pts,), dtype=torch.float32, device=dev)
+        boxes = torch.empty((n_pts, 4), dtype=torch.int16, device=dev)
+        splat_a = torch.empty((n_pts, 4), dtype=torch.float32, device=dev)
+        splat_b = torch.empty((n_pts, 4), dtype=torch.float32, device=dev)
+        splat_rgb = torch.empty((n_pts, 4), dtype=rgb_dt, device=dev)
+
+        lib = get_metal_splat_library()
+        if col_f16 and use_fp16_rgb:
+            proj_k = lib.project_splats_f16cr_msl
+        elif col_f16:
+            proj_k = lib.project_splats_f16c_msl
+        elif use_fp16_rgb:
+            proj_k = lib.project_splats_f16r_msl
+        else:
+            proj_k = lib.project_splats_msl
+
+        proj_threads = ((n_pts + 255) // 256) * 256
+        proj_k(
+            means_c,
+            lscales_c,
+            quats_c,
+            lopac_c,
+            colors_c,
+            eff_view,
+            proj_c,
+            m_c,
+            eye_c,
+            depth_keys,
+            boxes,
+            splat_a,
+            splat_b,
+            splat_rgb,
+            n_pts,
+            width,
+            height,
+            num_tx,
+            num_ty,
+            sh_bases,
+            has_model,
+            is_ortho,
+            float(near_val),
+            float(low_pass_eps),
+            float(opacity_scale),
+            float(scale_modifier),
+            int(tile_size),
+            threads=proj_threads,
+            group_size=256,
+        )
+
+        ctx.mark_non_differentiable(depth_keys, boxes)
+        ctx.save_for_backward(
+            means_c,
+            lscales_c,
+            quats_c,
+            lopac_c,
+            colors_c,
+            eff_view,
+            proj_c,
+            m_c,
+            eye_c,
+            depth_keys,
+        )
+        ctx.meta = (
+            n_pts,
+            width,
+            height,
+            sh_bases,
+            has_model,
+            is_ortho,
+            float(near_val),
+            float(low_pass_eps),
+            float(opacity_scale),
+            float(scale_modifier),
+            colors.shape,
+            logit_opacities.shape,
+        )
+        return splat_a, splat_b, splat_rgb, depth_keys, boxes
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        d_splat_a: Tensor | None,
+        d_splat_b: Tensor | None,
+        d_splat_rgb: Tensor | None,
+        _d_depth_keys: Tensor | None,
+        _d_boxes: Tensor | None,
+    ) -> tuple[Tensor | None, ...]:
+        (
+            means_c,
+            lscales_c,
+            quats_c,
+            lopac_c,
+            colors_c,
+            eff_view,
+            proj_c,
+            m_c,
+            eye_c,
+            depth_keys,
+        ) = ctx.saved_tensors
+        (
+            n_pts,
+            width,
+            height,
+            sh_bases,
+            has_model,
+            is_ortho,
+            near_val,
+            low_pass_eps,
+            opacity_scale,
+            scale_modifier,
+            colors_shape,
+            lopac_shape,
+        ) = ctx.meta
+
+        dev = means_c.device
+        ga = torch.zeros((n_pts, 4), dtype=torch.float32, device=dev) if d_splat_a is None else d_splat_a.contiguous()
+        gb = torch.zeros((n_pts, 4), dtype=torch.float32, device=dev) if d_splat_b is None else d_splat_b.contiguous()
+        if d_splat_rgb is None:
+            grgb = torch.zeros((n_pts, 4), dtype=torch.float32, device=dev)
+        else:
+            grgb = d_splat_rgb.to(dtype=torch.float32).contiguous()
+
+        d_means3d = torch.empty((n_pts, 3), dtype=torch.float32, device=dev)
+        d_log_scales = torch.empty((n_pts, 3), dtype=torch.float32, device=dev)
+        d_quats = torch.empty((n_pts, 4), dtype=torch.float32, device=dev)
+        d_lopac = torch.empty((n_pts,), dtype=torch.float32, device=dev)
+        d_colors = torch.empty(colors_shape, dtype=colors_c.dtype, device=dev)
+
+        lib = get_metal_splat_library()
+        bwd_k = lib.project_splats_backward_f16c_msl if colors_c.dtype == torch.float16 else lib.project_splats_backward_msl
+        proj_threads = ((n_pts + 255) // 256) * 256
+        pi_list = [n_pts, width, height, sh_bases, has_model, is_ortho]
+        pf_list = [near_val, low_pass_eps, opacity_scale, scale_modifier]
+        bwd_k(
+            means_c,
+            lscales_c,
+            quats_c,
+            lopac_c,
+            colors_c,
+            eff_view,
+            proj_c,
+            m_c,
+            eye_c,
+            depth_keys,
+            ga,
+            gb,
+            grgb,
+            d_means3d,
+            d_log_scales,
+            d_quats,
+            d_lopac,
+            d_colors,
+            pi_list,
+            pf_list,
+            threads=proj_threads,
+            group_size=256,
+        )
+        return (
+            d_means3d if ctx.needs_input_grad[0] else None,
+            d_log_scales if ctx.needs_input_grad[1] else None,
+            d_quats if ctx.needs_input_grad[2] else None,
+            d_lopac.view(lopac_shape) if ctx.needs_input_grad[3] else None,
+            d_colors if ctx.needs_input_grad[4] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _MetalCompositeSplatsFn(torch.autograd.Function):
+    """Threadgroup-cached forward & numerically stable back-to-front SIMD-reduced Metal 3DGS compositor."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        splat_a: Tensor,
+        splat_b: Tensor,
+        splat_rgb: Tensor,
+        fb_color: Tensor,
+        fb_depth: Tensor,
+        tile_splat_list: Tensor,
+        tile_ends: Tensor,
+        width: int,
+        height: int,
+        tile_size: int,
+        max_pairs: int,
+        depth_test: int,
+        write_depth: int,
+        depth_alpha_thresh: float,
+    ) -> tuple[Tensor, Tensor]:
+        dev = splat_a.device
+        num_tx = (width + tile_size - 1) // tile_size
+        num_ty = (height + tile_size - 1) // tile_size
+
+        sa_c = splat_a.detach().contiguous()
+        sb_c = splat_b.detach().contiguous()
+        srgb_c = splat_rgb.detach().contiguous()
+        fb_col_c = fb_color.detach().contiguous()
+        fb_dep_c = fb_depth.detach().contiguous()
+
+        out_color = torch.empty((height, width, 4), dtype=torch.float32, device=dev)
+        if write_depth != 0:
+            out_depth = torch.empty((height, width), dtype=torch.float32, device=dev)
+            out_depth_buf = out_depth
+        else:
+            out_depth = fb_depth
+            out_depth_buf = torch.zeros((4,), dtype=torch.float32, device=dev)
+
+        final_T = torch.empty((height, width), dtype=torch.float32, device=dev)
+        last_contrib = torch.empty((height, width), dtype=torch.int32, device=dev)
+
+        lib = get_metal_splat_library()
+        rgb_f16 = srgb_c.dtype == torch.float16
+        if rgb_f16:
+            kernel = lib.composite_splat_fwd_grad_fp16_16_msl if tile_size == 16 else lib.composite_splat_fwd_grad_fp16_8_msl
+        else:
+            kernel = lib.composite_splat_fwd_grad_16_msl if tile_size == 16 else lib.composite_splat_fwd_grad_8_msl
+        pi_list = [width, height, num_tx, max_pairs, depth_test, write_depth]
+        pf_list = [float(depth_alpha_thresh)]
+        kernel(
+            tile_splat_list,
+            tile_ends,
+            sa_c,
+            sb_c,
+            srgb_c,
+            fb_col_c,
+            fb_dep_c,
+            out_color,
+            out_depth_buf,
+            final_T,
+            last_contrib,
+            pi_list,
+            pf_list,
+            threads=(num_tx * tile_size, num_ty * tile_size),
+            group_size=(tile_size, tile_size),
+        )
+
+        if write_depth != 2:
+            ctx.mark_non_differentiable(out_depth)
+        ctx.save_for_backward(
+            tile_splat_list,
+            tile_ends,
+            sa_c,
+            sb_c,
+            srgb_c,
+            fb_col_c,
+            fb_dep_c,
+            final_T,
+            last_contrib,
+        )
+        ctx.meta = (width, height, num_tx, num_ty, tile_size, max_pairs, depth_test, write_depth)
+        return out_color, out_depth
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_out_color: Tensor | None,
+        grad_out_depth: Tensor | None,
+    ) -> tuple[Tensor | None, ...]:
+        (
+            tile_splat_list,
+            tile_ends,
+            sa_c,
+            sb_c,
+            srgb_c,
+            fb_col_c,
+            fb_dep_c,
+            final_T,
+            last_contrib,
+        ) = ctx.saved_tensors
+        width, height, num_tx, num_ty, tile_size, max_pairs, depth_test, write_depth = ctx.meta
+        dev = sa_c.device
+
+        dummy_f = torch.zeros((4,), dtype=torch.float32, device=dev)
+        has_grad_c = 1 if grad_out_color is not None else 0
+        has_grad_d = 1 if (write_depth == 2 and grad_out_depth is not None) else 0
+        g_col_buf = grad_out_color.contiguous() if has_grad_c else dummy_f
+        g_dep_buf = grad_out_depth.contiguous() if has_grad_d else dummy_f
+
+        d_splat_a = torch.zeros_like(sa_c)
+        d_splat_b = torch.zeros_like(sb_c)
+        d_splat_rgb = torch.zeros(srgb_c.shape, dtype=torch.float32, device=dev)
+
+        need_fb_c = 1 if ctx.needs_input_grad[3] else 0
+        need_fb_d = 1 if (write_depth == 2 and ctx.needs_input_grad[4]) else 0
+        grad_fb_color = torch.empty((height, width, 4), dtype=torch.float32, device=dev) if need_fb_c else dummy_f
+        grad_fb_depth = torch.empty((height, width), dtype=torch.float32, device=dev) if need_fb_d else dummy_f
+
+        lib = get_metal_splat_library()
+        rgb_f16 = srgb_c.dtype == torch.float16
+        if rgb_f16:
+            kernel = lib.composite_splat_bwd_fp16_16_msl if tile_size == 16 else lib.composite_splat_bwd_fp16_8_msl
+        else:
+            kernel = lib.composite_splat_bwd_16_msl if tile_size == 16 else lib.composite_splat_bwd_8_msl
+        pi_list = [
+            width,
+            height,
+            num_tx,
+            max_pairs,
+            depth_test,
+            has_grad_c,
+            has_grad_d,
+            need_fb_c,
+            need_fb_d,
+        ]
+        kernel(
+            tile_splat_list,
+            tile_ends,
+            sa_c,
+            sb_c,
+            srgb_c,
+            fb_col_c,
+            fb_dep_c,
+            final_T,
+            last_contrib,
+            g_col_buf,
+            g_dep_buf,
+            d_splat_a,
+            d_splat_b,
+            d_splat_rgb,
+            grad_fb_color,
+            grad_fb_depth,
+            pi_list,
+            threads=(num_tx * tile_size, num_ty * tile_size),
+            group_size=(tile_size, tile_size),
+        )
+        return (
+            d_splat_a if ctx.needs_input_grad[0] else None,
+            d_splat_b if ctx.needs_input_grad[1] else None,
+            (d_splat_rgb.to(dtype=srgb_c.dtype) if rgb_f16 else d_splat_rgb) if ctx.needs_input_grad[2] else None,
+            grad_fb_color if need_fb_c else None,
+            grad_fb_depth if need_fb_d else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _choose_num_chunks(num_points: int, num_tiles: int) -> int:
+    """Scale tile-binning chunks with point count (up to 1024 threadgroups, <= 8 MB scratch)."""
+    max_tc_elems = 2_097_152  # 8 MB for int32 counts / offsets
+    max_chunks = max(16, min(1024, max_tc_elems // max(num_tiles, 1)))
+    return min(max(1, (num_points + 127) // 128), max_chunks)
+
+
+def _bin_metal_splat_tiles(
+    depth_keys: Tensor,
+    boxes: Tensor,
+    width: int,
+    height: int,
+    tile_size: int,
+) -> tuple[Tensor, Tensor, int]:
+    """GPU depth sort + 3-stage prefix-sum tile binning returning owned `(tile_splat_list, tile_ends, num_pairs)`."""
+    dev = depth_keys.device
+    n_pts = int(depth_keys.shape[0])
+    num_tx = (width + tile_size - 1) // tile_size
+    num_ty = (height + tile_size - 1) // tile_size
+    num_tiles = num_tx * num_ty
+    num_chunks = _choose_num_chunks(n_pts, num_tiles)
+    chunk_size = (n_pts + num_chunks - 1) // num_chunks
+
+    lib = get_metal_splat_library()
+    tile_chunk_counts, incl_offsets = _SPLAT_SCRATCH.ensure_tile_chunks(num_tiles, num_chunks, dev)
+
+    depth_order = torch.argsort(depth_keys)
+    if not depth_order.is_contiguous():
+        depth_order = depth_order.contiguous()
+
+    proj_threads = ((n_pts + 255) // 256) * 256
+    tile_chunk_counts.zero_()
+    lib.count_tile_chunks_msl(
+        depth_order,
+        depth_keys,
+        boxes,
+        tile_chunk_counts,
+        n_pts,
+        num_tx,
+        num_chunks,
+        chunk_size,
+        threads=proj_threads,
+        group_size=256,
+    )
+
+    torch.cumsum(tile_chunk_counts, dim=0, dtype=torch.int32, out=incl_offsets)
+    tile_ends = incl_offsets[num_chunks - 1 :: num_chunks].clone().contiguous()
+    num_pairs = int(tile_ends[-1].item()) if num_tiles > 0 else 0
+    if num_pairs == 0:
+        return torch.empty((1,), dtype=torch.int32, device=dev), tile_ends, 0
+
+    tile_splat_list = torch.empty((num_pairs,), dtype=torch.int32, device=dev)
+    lib.scatter_tile_chunks_msl(
+        depth_order,
+        depth_keys,
+        boxes,
+        tile_chunk_counts,
+        incl_offsets,
+        tile_splat_list,
+        n_pts,
+        num_tx,
+        num_chunks,
+        chunk_size,
+        num_pairs,
+        threads=num_chunks * 32,
+        group_size=32,
+    )
+    return tile_splat_list, tile_ends, num_pairs
+
+
+def _forward_metal_splat_autograd(
     fb: Framebuffer,
     cloud: GaussianCloud,
     camera: Camera,
     model: Tensor | None,
+    tile_size: int,
     opacity_scale: float,
     scale_modifier: float,
     low_pass_eps: float,
@@ -1703,21 +3193,162 @@ def _forward_metal_splat(
     depth_write: bool,
     render_depth: bool,
     depth_alpha_threshold: float,
+    use_fp16_rgb: bool = False,
 ) -> Framebuffer:
-    """Zero-sync 3-stage Metal EWA projection -> GPU prefix-sum tile binning -> (16, 16) tile compositing."""
+    """Fused Metal forward+backward 3DGS pipeline on MPS supporting full RGBA, depth occlusion & expected depth."""
     dev = fb.device
     n_pts = cloud.num_points
     if n_pts == 0:
         return fb
 
     height, width = fb.height, fb.width
-    num_tx = (width + 15) // 16
-    num_ty = (height + 15) // 16
+    use_expected_depth = render_depth or depth_write
+    write_d_flag = 2 if use_expected_depth else 0
+
+    if not _camera_or_model_needs_grad(camera, model):
+        v_mat = camera.view.detach().to(device=dev, dtype=torch.float32)
+        p_mat = camera.proj.detach().to(device=dev, dtype=torch.float32)
+        dummy_f = torch.zeros((16,), dtype=torch.float32, device=dev)
+        if model is not None:
+            m_c = model.detach().to(device=dev, dtype=torch.float32).contiguous()
+            eff_view = (v_mat @ m_c).contiguous()
+            has_model = 1
+        else:
+            m_c = dummy_f
+            eff_view = v_mat.contiguous()
+            has_model = 0
+        proj_c = p_mat.contiguous()
+        eye_c = camera.eye.detach().to(device=dev, dtype=torch.float32).contiguous()
+
+        sh_bases = int(cloud.colors.shape[1]) if cloud.colors.ndim == 3 else 0
+        is_ortho = 1 if _is_ortho_camera(camera) else 0
+
+        splat_a, splat_b, splat_rgb, depth_keys, boxes = _MetalProjectSplatsFn.apply(
+            cloud.means3d,
+            cloud.log_scales,
+            cloud.quats,
+            cloud.logit_opacities,
+            cloud.colors,
+            eff_view,
+            proj_c,
+            m_c,
+            eye_c,
+            width,
+            height,
+            tile_size,
+            sh_bases,
+            has_model,
+            is_ortho,
+            float(camera.near),
+            float(low_pass_eps),
+            float(opacity_scale),
+            float(scale_modifier),
+            bool(use_fp16_rgb),
+        )
+
+        grad_hook = getattr(cloud, "_means2d_grad_hook", None)
+        if grad_hook is not None and torch.is_grad_enabled() and splat_a.requires_grad:
+            def _on_splat_a_grad(g_a: Tensor, dk: Tensor = depth_keys, w: int = width, h: int = height) -> None:
+                vis_ids = torch.nonzero(dk <= 1.0, as_tuple=False).reshape(-1)
+                if vis_ids.numel() > 0:
+                    grad_hook(vis_ids, g_a[vis_ids, :2], w, h)
+
+            splat_a.register_hook(_on_splat_a_grad)
+    else:
+        # Camera or model requires grad: run differentiable PyTorch projection then fused Metal compositor
+        proj = project_gaussians(
+            cloud=cloud,
+            camera=camera,
+            width=width,
+            height=height,
+            model=model,
+            low_pass_eps=low_pass_eps,
+            opacity_scale=opacity_scale,
+            scale_modifier=scale_modifier,
+        )
+        n_vis = int(proj.active_ids.numel())
+        if n_vis == 0:
+            return fb
+
+        conic = proj.inv_cov2d
+        z_pad = torch.zeros((n_vis, 1), dtype=torch.float32, device=dev)
+        splat_a = torch.cat([proj.means2d, conic[:, 0, 0:1], conic[:, 0, 1:2]], dim=-1)
+        splat_b = torch.cat([conic[:, 1, 1:2], proj.opacities.unsqueeze(-1), proj.z_ndc.unsqueeze(-1), z_pad], dim=-1)
+        splat_rgb = torch.cat([proj.rgbs, z_pad], dim=-1)
+        if use_fp16_rgb:
+            splat_rgb = splat_rgb.to(dtype=torch.float16)
+
+        with torch.no_grad():
+            num_tx = (width + tile_size - 1) // tile_size
+            num_ty = (height + tile_size - 1) // tile_size
+            sx_det = proj.means2d[:, 0].detach()
+            sy_det = proj.means2d[:, 1].detach()
+            max_rad = float(max(width, height))
+            rx_det = proj.rx.detach().clamp(max=max_rad)
+            ry_det = proj.ry.detach().clamp(max=max_rad)
+            inv_ts = 1.0 / float(tile_size)
+            tx0 = torch.floor((sx_det - rx_det) * inv_ts).clamp(0, num_tx - 1).to(torch.int16)
+            tx1 = torch.floor((sx_det + rx_det) * inv_ts).clamp(0, num_tx - 1).to(torch.int16)
+            ty0 = torch.floor((sy_det - ry_det) * inv_ts).clamp(0, num_ty - 1).to(torch.int16)
+            ty1 = torch.floor((sy_det + ry_det) * inv_ts).clamp(0, num_ty - 1).to(torch.int16)
+            boxes = torch.stack([tx0, tx1, ty0, ty1], dim=-1).contiguous()
+            depth_keys = proj.z_ndc.detach().contiguous()
+
+    with torch.no_grad():
+        tile_splat_list, tile_ends, num_pairs = _bin_metal_splat_tiles(depth_keys, boxes, width, height, tile_size)
+
+    if num_pairs == 0:
+        return fb
+
+    out_color, out_depth = _MetalCompositeSplatsFn.apply(
+        splat_a,
+        splat_b,
+        splat_rgb,
+        fb.color,
+        fb.depth,
+        tile_splat_list,
+        tile_ends,
+        width,
+        height,
+        tile_size,
+        num_pairs,
+        1 if depth_test else 0,
+        write_d_flag,
+        float(depth_alpha_threshold),
+    )
+    return Framebuffer(color=out_color, depth=out_depth, vis_tri_id=fb.vis_tri_id)
+
+
+def _forward_metal_splat(
+    fb: Framebuffer,
+    cloud: GaussianCloud,
+    camera: Camera,
+    model: Tensor | None,
+    tile_size: int,
+    opacity_scale: float,
+    scale_modifier: float,
+    low_pass_eps: float,
+    depth_test: bool,
+    depth_write: bool,
+    render_depth: bool,
+    depth_alpha_threshold: float,
+    use_fp16_rgb: bool = False,
+) -> Framebuffer:
+    """Zero-sync 3-stage Metal EWA projection -> GPU prefix-sum tile binning -> tile compositing."""
+    dev = fb.device
+    n_pts = cloud.num_points
+    if n_pts == 0:
+        return fb
+
+    height, width = fb.height, fb.width
+    num_tx = (width + tile_size - 1) // tile_size
+    num_ty = (height + tile_size - 1) // tile_size
     num_tiles = num_tx * num_ty
-    num_chunks = min(max(1, (n_pts + 127) // 128), 64)
+    num_chunks = _choose_num_chunks(n_pts, num_tiles)
     chunk_size = (n_pts + num_chunks - 1) // num_chunks
 
     lib = get_metal_splat_library()
+    dynamic_pair_alloc = n_pts > 500_000
     (
         depth_keys,
         boxes,
@@ -1729,7 +3360,14 @@ def _forward_metal_splat(
         incl_offsets,
         tile_splat_list,
         max_pairs,
-    ) = _SPLAT_SCRATCH.ensure(n_pts, num_tiles, num_chunks, dev)
+    ) = _SPLAT_SCRATCH.ensure(
+        n_pts,
+        num_tiles,
+        num_chunks,
+        dev,
+        use_fp16_rgb=use_fp16_rgb,
+        alloc_pair_buf=not dynamic_pair_alloc,
+    )
 
     v_mat = camera.view
     if v_mat.device != dev:
@@ -1776,8 +3414,18 @@ def _forward_metal_splat(
     is_ortho = 1 if _is_ortho_camera(camera) else 0
 
     # Stage 1: EWA projection + SH evaluation + GPU depth sort
+    col_f16 = colors_c.dtype == torch.float16
+    if col_f16 and use_fp16_rgb:
+        proj_k = lib.project_splats_f16cr_msl
+    elif col_f16:
+        proj_k = lib.project_splats_f16c_msl
+    elif use_fp16_rgb:
+        proj_k = lib.project_splats_f16r_msl
+    else:
+        proj_k = lib.project_splats_msl
+
     proj_threads = ((n_pts + 255) // 256) * 256
-    lib.project_splats_msl(
+    proj_k(
         means_c,
         lscales_c,
         quats_c,
@@ -1804,6 +3452,7 @@ def _forward_metal_splat(
         float(low_pass_eps),
         float(opacity_scale),
         float(scale_modifier),
+        int(tile_size),
         threads=proj_threads,
         group_size=256,
     )
@@ -1829,6 +3478,13 @@ def _forward_metal_splat(
 
     torch.cumsum(tile_chunk_counts, dim=0, dtype=torch.int32, out=incl_offsets)
 
+    if dynamic_pair_alloc:
+        actual_pairs = int(incl_offsets[num_tiles * num_chunks - 1].item()) if num_tiles > 0 else 0
+        if actual_pairs == 0:
+            return fb
+        tile_splat_list, max_pairs = _SPLAT_SCRATCH.ensure_pair_list(actual_pairs, dev)
+    assert tile_splat_list is not None
+
     lib.scatter_tile_chunks_msl(
         depth_order,
         depth_keys,
@@ -1845,7 +3501,7 @@ def _forward_metal_splat(
         group_size=32,
     )
 
-    # Stage 3: Cooperative (16, 16) per-tile front-to-back alpha & depth compositing
+    # Stage 3: Cooperative per-tile front-to-back alpha & depth compositing
     fb_col_c = fb.color.detach()
     fb_col_c = fb_col_c if fb_col_c.is_contiguous() else fb_col_c.contiguous()
     fb_dep_c = fb.depth.detach()
@@ -1865,7 +3521,11 @@ def _forward_metal_splat(
         out_depth_buf = dummy_f
         write_d_flag = 0
 
-    lib.composite_splat_tiles_msl(
+    if use_fp16_rgb:
+        comp_kernel = lib.composite_splat_tiles_fp16_16_msl if tile_size == 16 else lib.composite_splat_tiles_fp16_8_msl
+    else:
+        comp_kernel = lib.composite_splat_tiles_msl if tile_size == 16 else lib.composite_splat_tiles_8_msl
+    comp_kernel(
         tile_splat_list,
         incl_offsets,
         splat_a,
@@ -1883,8 +3543,8 @@ def _forward_metal_splat(
         1 if depth_test else 0,
         write_d_flag,
         float(depth_alpha_threshold),
-        threads=(num_tx * 16, num_ty * 16),
-        group_size=(16, 16),
+        threads=(num_tx * tile_size, num_ty * tile_size),
+        group_size=(tile_size, tile_size),
     )
 
     return Framebuffer(color=out_color, depth=out_depth, vis_tri_id=fb.vis_tri_id)
@@ -1908,8 +3568,10 @@ class SplatPipeline(nn.Module):
         low_pass_eps: float = 0.3,
         slab_size: int = 64,
         render_depth: bool = False,
+        precision: Literal["fp32", "fp16"] = "fp32",
     ) -> None:
         super().__init__()
+        assert precision in ("fp32", "fp16"), f"Expected precision in ('fp32', 'fp16'), got {precision!r}"
         self.tile_size = int(tile_size)
         self.depth_test = bool(depth_test)
         self.depth_write = bool(depth_write)
@@ -1917,6 +3579,7 @@ class SplatPipeline(nn.Module):
         self.low_pass_eps = float(low_pass_eps)
         self.slab_size = int(slab_size)
         self.render_depth = bool(render_depth)
+        self.precision: Literal["fp32", "fp16"] = precision
 
     def forward(
         self,
@@ -1929,6 +3592,7 @@ class SplatPipeline(nn.Module):
         render_depth: bool | None = None,
     ) -> Framebuffer:
         want_expected_depth = self.render_depth if render_depth is None else bool(render_depth)
+        use_fp16_rgb = self.precision == "fp16"
 
         if _can_use_metal_splat(fb, cloud, camera, model, self.tile_size):
             return _forward_metal_splat(
@@ -1936,6 +3600,7 @@ class SplatPipeline(nn.Module):
                 cloud=cloud,
                 camera=camera,
                 model=model,
+                tile_size=self.tile_size,
                 opacity_scale=opacity_scale,
                 scale_modifier=scale_modifier,
                 low_pass_eps=self.low_pass_eps,
@@ -1943,6 +3608,24 @@ class SplatPipeline(nn.Module):
                 depth_write=self.depth_write,
                 render_depth=want_expected_depth,
                 depth_alpha_threshold=self.depth_alpha_threshold,
+                use_fp16_rgb=use_fp16_rgb,
+            )
+
+        if _can_use_metal_splat_autograd(fb, cloud, self.tile_size):
+            return _forward_metal_splat_autograd(
+                fb=fb,
+                cloud=cloud,
+                camera=camera,
+                model=model,
+                tile_size=self.tile_size,
+                opacity_scale=opacity_scale,
+                scale_modifier=scale_modifier,
+                low_pass_eps=self.low_pass_eps,
+                depth_test=self.depth_test,
+                depth_write=self.depth_write,
+                render_depth=want_expected_depth,
+                depth_alpha_threshold=self.depth_alpha_threshold,
+                use_fp16_rgb=use_fp16_rgb,
             )
 
         dev = fb.device
@@ -2216,10 +3899,11 @@ class GaussianTrainer:
         if not cloud.trainable:
             raise ValueError("GaussianTrainer requires a GaussianCloud initialized with trainable=True.")
         self.cloud = cloud
+        col_eps = max(float(eps), 1e-4) if cloud.colors.dtype == torch.float16 else float(eps)
         self.optimizer = torch.optim.Adam(
             [
                 {"name": "means3d", "params": [cloud.means3d], "lr": float(lr_means)},
-                {"name": "colors", "params": [cloud.colors], "lr": float(lr_colors)},
+                {"name": "colors", "params": [cloud.colors], "lr": float(lr_colors), "eps": col_eps},
                 {"name": "logit_opacities", "params": [cloud.logit_opacities], "lr": float(lr_opacities)},
                 {"name": "log_scales", "params": [cloud.log_scales], "lr": float(lr_scales)},
                 {"name": "quats", "params": [cloud.quats], "lr": float(lr_quats)},
@@ -2268,7 +3952,7 @@ class GaussianTrainer:
         for group in self.optimizer.param_groups:
             name = group["name"]
             old_param = group["params"][0]
-            ext = extension_dict[name].detach().to(device=old_param.device, dtype=torch.float32)
+            ext = extension_dict[name].detach().to(device=old_param.device, dtype=old_param.dtype)
             new_param = nn.Parameter(torch.cat([old_param.detach(), ext], dim=0).contiguous())
 
             if old_param in self.optimizer.state:
@@ -2317,7 +4001,7 @@ class GaussianTrainer:
             if group["name"] != target_name:
                 continue
             old_param = group["params"][0]
-            new_param = nn.Parameter(new_tensor.detach().to(device=old_param.device, dtype=torch.float32).contiguous())
+            new_param = nn.Parameter(new_tensor.detach().to(device=old_param.device, dtype=old_param.dtype).contiguous())
             if old_param in self.optimizer.state:
                 st = self.optimizer.state.pop(old_param)
                 st["exp_avg"] = torch.zeros_like(new_param)

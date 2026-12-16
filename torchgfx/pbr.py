@@ -12,6 +12,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import metal_kernels as _mk
+from ._pbr_diff_metal import (
+    interp_gbuffer_geom_metal,
+    sample_sky_rgba_metal,
+    sample_tex_trilinear_metal,
+    shade_pbr_opaque_metal,
+)
 from .device import default_device
 from .math3d import Camera, normalize, transform_homogeneous
 from .rasterizer import (
@@ -3506,6 +3512,9 @@ def _sample_tex_trilinear_repeat_pytorch(
     if base_h < 2 or base_w < 2 or uv.shape[0] == 0:
         return _sample_mip_bilinear_repeat_pytorch(td, uv)
 
+    if _mk.METAL_ENABLED and uv.device.type == "mps" and torch.backends.mps.is_available():
+        return sample_tex_trilinear_metal(tex, uv, du_dx, dv_dx, du_dy, dv_dy, mip_bias=mip_bias)
+
     tw_f = float(base_w)
     th_f = float(base_h)
     rx2 = (du_dx * tw_f).square() + (dv_dx * th_f).square()
@@ -4515,6 +4524,90 @@ class PBRPipeline(nn.Module):
             vis_tri_id=vis_tri,
         )
 
+    @classmethod
+    def _rasterize_vis_metal_diff(
+        cls,
+        clip_pos: Tensor,
+        faces: Tensor,
+        global_tri_ids: Tensor,
+        all_faces: Tensor,
+        init_depth: Tensor,
+        width: int,
+        height: int,
+        cull: Literal["back", "front", "none"],
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Metal Visibility Buffer + exact differentiable homogeneous Cramer barycentrics & depth."""
+        dev = clip_pos.device
+        no_hit_vis = torch.full((height, width), -1, dtype=torch.int64, device=dev)
+        empty_i = torch.empty((0,), dtype=torch.int64, device=dev)
+        empty_b = torch.empty((0, 3), dtype=torch.float32, device=dev)
+        if faces.numel() == 0:
+            return no_hit_vis, init_depth.clone(), empty_i, empty_b
+
+        num_v = int(clip_pos.shape[0])
+        num_f = int(faces.shape[0])
+        num_pix = height * width
+        num_tx = (width + 15) // 16
+        num_ty = (height + 15) // 16
+        num_tiles = num_tx * num_ty
+        cull_code = {"back": 0, "front": 1, "none": 2}.get(cull, 0)
+
+        cache = _get_pbr_cache(dev)
+        lib = get_metal_pbr_library()
+        cache.ensure_scratch(num_v, num_f, num_pix, num_tiles, dev)
+        assert cache.clip_p is not None and cache.bary is not None
+
+        with torch.no_grad():
+            cache.clip_p[:num_v].copy_(clip_pos.detach().to(torch.float32))
+            faces_i32 = faces.detach().to(torch.int32).contiguous()
+            gids_i32 = global_tri_ids.detach().to(torch.int32).contiguous()
+            init_d_c = init_depth.detach().to(torch.float32).contiguous()
+            vis_out = torch.empty((height, width), dtype=torch.int64, device=dev)
+            depth_tmp = torch.empty((height, width), dtype=torch.float32, device=dev)
+            bary_view = cache.bary[:num_pix]
+            cls._dispatch_pbr_raster_pass(
+                lib, cache, faces_i32, gids_i32, init_d_c, 1,
+                vis_out, bary_view, depth_tmp, width, height, num_tx, num_ty, cull_code,
+            )
+            cov_pix = torch.nonzero(vis_out.reshape(-1) >= 0, as_tuple=False).squeeze(-1)
+
+        if cov_pix.numel() == 0:
+            return no_hit_vis, init_depth.clone(), empty_i, empty_b
+
+        if not (torch.is_grad_enabled() and (clip_pos.requires_grad or init_depth.requires_grad)):
+            return vis_out, depth_tmp, cov_pix, bary_view[cov_pix].clone()
+
+        cov_gtri = vis_out.reshape(-1)[cov_pix]
+        tri_v = all_faces[cov_gtri]
+        tri_cp = clip_pos[tri_v]
+
+        cov_py_f = torch.div(cov_pix, width, rounding_mode="floor").to(torch.float32)
+        cov_px_f = torch.remainder(cov_pix, width).to(torch.float32)
+        x_ndc = ((cov_px_f + 0.5) * 2.0) / float(width) - 1.0
+        y_ndc = 1.0 - ((cov_py_f + 0.5) * 2.0) / float(height)
+
+        q0 = tri_cp[:, 0, [0, 1, 3]]
+        q1 = tri_cp[:, 1, [0, 1, 3]]
+        q2 = tri_cp[:, 2, [0, 1, 3]]
+        e0 = torch.linalg.cross(q1, q2)
+        e1 = torch.linalg.cross(q2, q0)
+        e2 = torch.linalg.cross(q0, q1)
+
+        u0 = e0[:, 0] * x_ndc + e0[:, 1] * y_ndc + e0[:, 2]
+        u1 = e1[:, 0] * x_ndc + e1[:, 1] * y_ndc + e1[:, 2]
+        u2 = e2[:, 0] * x_ndc + e2[:, 1] * y_ndc + e2[:, 2]
+        u_sum = u0 + u1 + u2
+        safe_sum = torch.where(u_sum.abs() > 1e-12, u_sum, torch.ones_like(u_sum))
+        w_bary = torch.stack([u0 / safe_sum, u1 / safe_sum, u2 / safe_sum], dim=-1)
+
+        z_num = w_bary[:, 0] * tri_cp[:, 0, 2] + w_bary[:, 1] * tri_cp[:, 1, 2] + w_bary[:, 2] * tri_cp[:, 2, 2]
+        w_den = (
+            w_bary[:, 0] * tri_cp[:, 0, 3] + w_bary[:, 1] * tri_cp[:, 1, 3] + w_bary[:, 2] * tri_cp[:, 2, 3]
+        ).clamp(min=1e-7)
+        exact_d = (z_num / w_den).clamp(0.0, 1.0)
+        new_depth = init_depth.reshape(-1).scatter(0, cov_pix, exact_d).reshape(height, width)
+        return vis_out, new_depth, cov_pix, w_bary
+
     @staticmethod
     def _rasterize_vis_pure_pytorch(
         clip_pos: Tensor,
@@ -4712,14 +4805,17 @@ class PBRPipeline(nn.Module):
         num_pix = height * width
         is_ortho = bool(getattr(camera, "is_ortho", False))
         v_mat = camera.view
-        if is_ortho:
-            ortho_rd = normalize(-v_mat[2, :3].view(1, 1, 3)).expand(height, width, 3)
-            sky_rgb = env.sample_sky(ortho_rd)
+        use_metal_diff = _mk.METAL_ENABLED and dev.type == "mps" and torch.backends.mps.is_available()
+        if use_metal_diff and (is_ortho or type(camera) is Camera):
+            base_color = sample_sky_rgba_metal(env.env_map, camera, width, height, is_ortho=is_ortho)
         else:
-            _, ray_dirs, _ = camera.generate_rays(height, width)
-            sky_rgb = env.sample_sky(ray_dirs)  # (H, W, 3)
-
-        base_color = torch.cat([sky_rgb, torch.ones((height, width, 1), dtype=torch.float32, device=dev)], dim=-1)
+            if is_ortho:
+                ortho_rd = normalize(-v_mat[2, :3].view(1, 1, 3)).expand(height, width, 3)
+                sky_rgb = env.sample_sky(ortho_rd)
+            else:
+                _, ray_dirs, _ = camera.generate_rays(height, width)
+                sky_rgb = env.sample_sky(ray_dirs)  # (H, W, 3)
+            base_color = torch.cat([sky_rgb, torch.ones((height, width, 1), dtype=torch.float32, device=dev)], dim=-1)
         base_depth = torch.ones((height, width), dtype=torch.float32, device=dev)
         base_alb_met = torch.zeros((height, width, 4), dtype=torch.float32, device=dev)
         base_nrm_rgh = torch.cat(
@@ -4824,61 +4920,93 @@ class PBRPipeline(nn.Module):
         if op_faces_l:
             op_faces = torch.cat(op_faces_l, dim=0)
             op_glob = torch.cat(op_glob_l, dim=0)
-            vis_op, depth_op, cov_pix, w_bary = self._rasterize_vis_pure_pytorch(
-                clip_all, op_faces, op_glob, curr_depth, width, height, cull=self.cull
-            )
+            if use_metal_diff:
+                vis_op, depth_op, cov_pix, w_bary = self._rasterize_vis_metal_diff(
+                    clip_all, op_faces, op_glob, all_faces, curr_depth, width, height, cull=self.cull
+                )
+            else:
+                vis_op, depth_op, cov_pix, w_bary = self._rasterize_vis_pure_pytorch(
+                    clip_all, op_faces, op_glob, curr_depth, width, height, cull=self.cull
+                )
             if cov_pix.numel() > 0:
                 curr_depth = depth_op
                 curr_vis = vis_op
                 cov_gtri = vis_op.reshape(-1)[cov_pix]
-                tri_v = all_faces[cov_gtri]  # (N_vis, 3)
-                wb3 = w_bary.unsqueeze(-1)
-
-                pos = (wpos_all[tri_v] * wb3).sum(dim=1)
-                geom_n = normalize((wnrm_all[tri_v] * wb3).sum(dim=1))
-                tg_i = (wtng_all[tri_v] * wb3).sum(dim=1)
-                tri_uv = uv_all[tri_v]  # (N_vis, 3, 2)
-                uv_i = (tri_uv * wb3).sum(dim=1)
-
-                # Analytical Olano-Greer homogeneous screen-space UV derivatives matching shade_gbuffer_pbr_msl
-                cov_py_f = torch.div(cov_pix, width, rounding_mode="floor").to(torch.float32)
-                cov_px_f = torch.remainder(cov_pix, width).to(torch.float32)
-                x_ndc = ((cov_px_f + 0.5) * 2.0) / float(width) - 1.0
-                y_ndc = 1.0 - ((cov_py_f + 0.5) * 2.0) / float(height)
-                tri_cp = clip_all[tri_v]  # (N_vis, 3, 4)
-                q0 = tri_cp[:, 0, [0, 1, 3]]
-                q1 = tri_cp[:, 1, [0, 1, 3]]
-                q2 = tri_cp[:, 2, [0, 1, 3]]
-                e0 = torch.linalg.cross(q1, q2)
-                e1 = torch.linalg.cross(q2, q0)
-                e2 = torch.linalg.cross(q0, q1)
-                e_sum = e0 + e1 + e2
-                denom = e_sum[:, 0] * x_ndc + e_sum[:, 1] * y_ndc + e_sum[:, 2]
-                valid_den = denom.abs() > 1e-12
-                inv_den = torch.where(valid_den, 1.0 / torch.where(valid_den, denom, torch.ones_like(denom)), torch.zeros_like(denom))
-                fu_xy = tri_uv[:, 0, 0:1] * e0[:, :2] + tri_uv[:, 1, 0:1] * e1[:, :2] + tri_uv[:, 2, 0:1] * e2[:, :2]
-                fv_xy = tri_uv[:, 0, 1:2] * e0[:, :2] + tri_uv[:, 1, 1:2] * e1[:, :2] + tri_uv[:, 2, 1:2] * e2[:, :2]
-                dx_ndc = 2.0 / float(width)
-                dy_ndc = -2.0 / float(height)
-                du_dx_raw = (fu_xy[:, 0] - uv_i[:, 0] * e_sum[:, 0]) * inv_den * dx_ndc
-                du_dy_raw = (fu_xy[:, 1] - uv_i[:, 0] * e_sum[:, 1]) * inv_den * dy_ndc
-                dv_dx_raw = (fv_xy[:, 0] - uv_i[:, 1] * e_sum[:, 0]) * inv_den * dx_ndc
-                dv_dy_raw = (fv_xy[:, 1] - uv_i[:, 1] * e_sum[:, 1]) * inv_den * dy_ndc
-
-                t_ortho = tg_i[:, :3] - geom_n * (geom_n * tg_i[:, :3]).sum(dim=-1, keepdim=True)
-                t_len = torch.linalg.vector_norm(t_ortho, dim=-1, keepdim=True)
-                up = torch.where(
-                    geom_n[:, 1:2].abs() < 0.99,
-                    torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float32, device=dev),
-                    torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32, device=dev),
-                )
-                tang_t = torch.where(t_len >= 1e-6, t_ortho / t_len.clamp(min=1e-8), normalize(torch.linalg.cross(up, geom_n)))
-                hand = torch.where(tg_i[:, 3:4] < 0.0, -torch.ones_like(tg_i[:, 3:4]), torch.ones_like(tg_i[:, 3:4]))
-                bitang_b = hand * torch.linalg.cross(geom_n, tang_t)
-
                 n_vis = cov_pix.shape[0]
                 frag_inst = tri_inst[cov_gtri]
-                v_dir = normalize(-v_mat[2, :3].view(1, 3)).expand(n_vis, 3) if is_ortho else normalize(camera.eye.view(1, 3) - pos)
+                geom_cam_grad = torch.is_grad_enabled() and (
+                    clip_all.requires_grad
+                    or wpos_all.requires_grad
+                    or wnrm_all.requires_grad
+                    or wtng_all.requires_grad
+                    or uv_all.requires_grad
+                    or camera.eye.requires_grad
+                    or v_mat.requires_grad
+                )
+                if use_metal_diff and not geom_cam_grad:
+                    pos, geom_n, tang_t, bitang_b, uv_i, du_dx_raw, du_dy_raw, dv_dx_raw, dv_dy_raw, v_dir = (
+                        interp_gbuffer_geom_metal(
+                            cov_pix=cov_pix,
+                            vis_op=vis_op,
+                            all_faces=all_faces,
+                            w_bary=w_bary,
+                            wpos_all=wpos_all,
+                            wnrm_all=wnrm_all,
+                            wtng_all=wtng_all,
+                            uv_all=uv_all,
+                            clip_all=clip_all,
+                            camera=camera,
+                            width=width,
+                            height=height,
+                            is_ortho=is_ortho,
+                        )
+                    )
+                else:
+                    tri_v = all_faces[cov_gtri]  # (N_vis, 3)
+                    wb3 = w_bary.unsqueeze(-1)
+
+                    pos = (wpos_all[tri_v] * wb3).sum(dim=1)
+                    geom_n = normalize((wnrm_all[tri_v] * wb3).sum(dim=1))
+                    tg_i = (wtng_all[tri_v] * wb3).sum(dim=1)
+                    tri_uv = uv_all[tri_v]  # (N_vis, 3, 2)
+                    uv_i = (tri_uv * wb3).sum(dim=1)
+
+                    # Analytical Olano-Greer homogeneous screen-space UV derivatives matching shade_gbuffer_pbr_msl
+                    cov_py_f = torch.div(cov_pix, width, rounding_mode="floor").to(torch.float32)
+                    cov_px_f = torch.remainder(cov_pix, width).to(torch.float32)
+                    x_ndc = ((cov_px_f + 0.5) * 2.0) / float(width) - 1.0
+                    y_ndc = 1.0 - ((cov_py_f + 0.5) * 2.0) / float(height)
+                    tri_cp = clip_all[tri_v]  # (N_vis, 3, 4)
+                    q0 = tri_cp[:, 0, [0, 1, 3]]
+                    q1 = tri_cp[:, 1, [0, 1, 3]]
+                    q2 = tri_cp[:, 2, [0, 1, 3]]
+                    e0 = torch.linalg.cross(q1, q2)
+                    e1 = torch.linalg.cross(q2, q0)
+                    e2 = torch.linalg.cross(q0, q1)
+                    e_sum = e0 + e1 + e2
+                    denom = e_sum[:, 0] * x_ndc + e_sum[:, 1] * y_ndc + e_sum[:, 2]
+                    valid_den = denom.abs() > 1e-12
+                    inv_den = torch.where(valid_den, 1.0 / torch.where(valid_den, denom, torch.ones_like(denom)), torch.zeros_like(denom))
+                    fu_xy = tri_uv[:, 0, 0:1] * e0[:, :2] + tri_uv[:, 1, 0:1] * e1[:, :2] + tri_uv[:, 2, 0:1] * e2[:, :2]
+                    fv_xy = tri_uv[:, 0, 1:2] * e0[:, :2] + tri_uv[:, 1, 1:2] * e1[:, :2] + tri_uv[:, 2, 1:2] * e2[:, :2]
+                    dx_ndc = 2.0 / float(width)
+                    dy_ndc = -2.0 / float(height)
+                    du_dx_raw = (fu_xy[:, 0] - uv_i[:, 0] * e_sum[:, 0]) * inv_den * dx_ndc
+                    du_dy_raw = (fu_xy[:, 1] - uv_i[:, 0] * e_sum[:, 1]) * inv_den * dy_ndc
+                    dv_dx_raw = (fv_xy[:, 0] - uv_i[:, 1] * e_sum[:, 0]) * inv_den * dx_ndc
+                    dv_dy_raw = (fv_xy[:, 1] - uv_i[:, 1] * e_sum[:, 1]) * inv_den * dy_ndc
+
+                    t_ortho = tg_i[:, :3] - geom_n * (geom_n * tg_i[:, :3]).sum(dim=-1, keepdim=True)
+                    t_len = torch.linalg.vector_norm(t_ortho, dim=-1, keepdim=True)
+                    up = torch.where(
+                        geom_n[:, 1:2].abs() < 0.99,
+                        torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float32, device=dev),
+                        torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32, device=dev),
+                    )
+                    tang_t = torch.where(t_len >= 1e-6, t_ortho / t_len.clamp(min=1e-8), normalize(torch.linalg.cross(up, geom_n)))
+                    hand = torch.where(tg_i[:, 3:4] < 0.0, -torch.ones_like(tg_i[:, 3:4]), torch.ones_like(tg_i[:, 3:4]))
+                    bitang_b = hand * torch.linalg.cross(geom_n, tang_t)
+                    v_dir = normalize(-v_mat[2, :3].view(1, 3)).expand(n_vis, 3) if is_ortho else normalize(camera.eye.view(1, 3) - pos)
 
                 final_albedo = torch.zeros((n_vis, 3), dtype=torch.float32, device=dev)
                 final_n = geom_n
@@ -4987,35 +5115,8 @@ class PBRPipeline(nn.Module):
                         final_f0_d = final_f0_d.scatter(0, idx1, f0d_val)
                         final_em = final_em.scatter(0, idx3, em_val)
 
-                f0 = final_f0_d * (1.0 - final_metal) + final_albedo * final_metal
-                ndotv = (final_n * v_dir).sum(dim=-1, keepdim=True).clamp(1e-4, 1.0)
-
-                brdf_ab = env.sample_brdf(ndotv.squeeze(-1), final_rough.squeeze(-1))
-                f_ss_ess = f0 * brdf_ab[:, 0:1] + brdf_ab[:, 1:2]
-                ess = (brdf_ab[:, 0:1] + brdf_ab[:, 1:2]).clamp(1e-4, 1.0)
-                ems = 1.0 - ess
-                f_avg = f0 + (1.0 - f0) * (1.0 / 21.0)
-                f_ms_ems = (f_ss_ess * f_avg / (1.0 - ems * f_avg).clamp(min=1e-5)) * ems
-                energy_comp = 1.0 + f0 * (1.0 / ess.clamp(min=1e-3) - 1.0)
-
-                h_dir = normalize(v_dir + l_dir.view(1, 3))
-                ndotl = (final_n * l_dir.view(1, 3)).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-                ndoth = (final_n * h_dir).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-                vdoth = (v_dir * h_dir).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-
-                alpha = final_rough * final_rough
-                alpha2 = (alpha * alpha).clamp(min=1e-6)
-                d_den = ndoth * ndoth * (alpha2 - 1.0) + 1.0
-                d_ggx = alpha2 / (math.pi * d_den * d_den + 1e-7)
-
-                k_dir = ((final_rough + 1.0) ** 2) * 0.125
-                vis_term = 0.25 / ((ndotv * (1.0 - k_dir) + k_dir) * (ndotl * (1.0 - k_dir) + k_dir))
-                f_dir = f0 + (1.0 - f0) * ((1.0 - vdoth) ** 5)
-                kd_dir = (1.0 - f_dir) * (1.0 - final_metal)
-                brdf = kd_dir * final_albedo * (1.0 / math.pi) + (d_ggx * vis_term) * f_dir * energy_comp
-
                 if shadow_map is not None:
-                    sh_vis = sample_shadow_pcf(
+                    sh_vis: Tensor | float = sample_shadow_pcf(
                         shadow_map=shadow_map,
                         world_pos=pos,
                         world_normal=geom_n,
@@ -5025,56 +5126,103 @@ class PBRPipeline(nn.Module):
                     ).unsqueeze(-1)
                 else:
                     sh_vis = 1.0
-                lo_direct = brdf * s_col.view(1, 3) * (ndotl * sh_vis)
 
-                # Punctual multi-light direct shading (PointLight & SpotLight, up to 32 lights)
-                all_punctual: list[tuple[bool, Any]] = [(False, pl) for pl in point_lights] + [
-                    (True, sl) for sl in spot_lights
-                ]
-                for is_spot, light in all_punctual[:32]:
-                    l_pos = torch.as_tensor(light.position, dtype=torch.float32, device=dev).view(1, 3)
-                    l_col = torch.as_tensor(light.color, dtype=torch.float32, device=dev).view(1, 3)
-                    l_int = torch.as_tensor(light.intensity, dtype=torch.float32, device=dev).view(1, 1)
-                    l_rng = torch.as_tensor(light.range, dtype=torch.float32, device=dev).clamp(min=1e-3).view(1, 1)
-                    to_l = l_pos - pos
-                    dist2 = (to_l * to_l).sum(dim=-1, keepdim=True)
-                    rng2 = l_rng * l_rng
-                    in_rng = (dist2 < rng2).to(torch.float32)
-                    pl_dir = to_l * torch.rsqrt(dist2.clamp(min=1e-8))
-                    pl_ndotl = (final_n * pl_dir).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-                    d_ratio2 = dist2 / rng2
-                    win = (1.0 - d_ratio2 * d_ratio2).clamp(0.0, 1.0)
-                    atten = ((win * win) / (dist2 + 0.05)) * in_rng
-                    if is_spot:
-                        sp_dir = normalize(torch.as_tensor(light.direction, dtype=torch.float32, device=dev)).view(1, 3)
-                        in_rad = torch.as_tensor(light.inner_cone_deg, dtype=torch.float32, device=dev) * (math.pi / 180.0)
-                        out_rad = torch.as_tensor(light.outer_cone_deg, dtype=torch.float32, device=dev) * (math.pi / 180.0)
-                        cos_in = torch.cos(in_rad)
-                        cos_out = torch.cos(out_rad)
-                        inv_cd = 1.0 / (cos_in - cos_out).clamp(min=1e-4)
-                        cd = (-pl_dir * sp_dir).sum(dim=-1, keepdim=True)
-                        spot_t = ((cd - cos_out) * inv_cd).clamp(0.0, 1.0)
-                        atten = atten * (spot_t * spot_t)
+                if use_metal_diff:
+                    hdr = shade_pbr_opaque_metal(
+                        pos=pos,
+                        final_n=final_n,
+                        v_dir=v_dir,
+                        final_albedo=final_albedo,
+                        final_rough=final_rough,
+                        final_metal=final_metal,
+                        final_f0_d=final_f0_d,
+                        final_ao=final_ao,
+                        final_em=final_em,
+                        sh_vis=sh_vis,
+                        l_dir=l_dir,
+                        s_col=s_col,
+                        point_lights=point_lights,
+                        spot_lights=spot_lights,
+                        env=env,
+                    )
+                else:
+                    f0 = final_f0_d * (1.0 - final_metal) + final_albedo * final_metal
+                    ndotv = (final_n * v_dir).sum(dim=-1, keepdim=True).clamp(1e-4, 1.0)
 
-                    pl_h = normalize(v_dir + pl_dir)
-                    pl_nh = (final_n * pl_h).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-                    pl_vh = (v_dir * pl_h).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
-                    pl_dden = pl_nh * pl_nh * (alpha2 - 1.0) + 1.0
-                    pl_d = alpha2 / (math.pi * pl_dden * pl_dden + 1e-7)
-                    pl_vis = 0.25 / ((ndotv * (1.0 - k_dir) + k_dir) * (pl_ndotl * (1.0 - k_dir) + k_dir))
-                    pl_f = f0 + (1.0 - f0) * ((1.0 - pl_vh) ** 5)
-                    pl_kd = (1.0 - pl_f) * (1.0 - final_metal)
-                    pl_brdf = pl_kd * final_albedo * (1.0 / math.pi) + (pl_d * pl_vis) * pl_f * energy_comp
-                    lo_direct = lo_direct + pl_brdf * (l_col * l_int) * (pl_ndotl * atten)
+                    brdf_ab = env.sample_brdf(ndotv.squeeze(-1), final_rough.squeeze(-1))
+                    f_ss_ess = f0 * brdf_ab[:, 0:1] + brdf_ab[:, 1:2]
+                    ess = (brdf_ab[:, 0:1] + brdf_ab[:, 1:2]).clamp(1e-4, 1.0)
+                    ems = 1.0 - ess
+                    f_avg = f0 + (1.0 - f0) * (1.0 / 21.0)
+                    f_ms_ems = (f_ss_ess * f_avg / (1.0 - ems * f_avg).clamp(min=1e-5)) * ems
+                    energy_comp = 1.0 + f0 * (1.0 / ess.clamp(min=1e-3) - 1.0)
 
-                irr = env.sample_irradiance(final_n)
-                refl = 2.0 * (final_n * v_dir).sum(dim=-1, keepdim=True) * final_n - v_dir
-                pref_col = env.sample_prefiltered(refl, final_rough.squeeze(-1))
-                spec_ibl = pref_col * f_ss_ess
-                kd_ibl = (1.0 - (f_ss_ess + f_ms_ems)).clamp(min=0.0) * (1.0 - final_metal)
-                ibl_total = spec_ibl + (f_ms_ems + kd_ibl * final_albedo) * irr
+                    h_dir = normalize(v_dir + l_dir.view(1, 3))
+                    ndotl = (final_n * l_dir.view(1, 3)).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+                    ndoth = (final_n * h_dir).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+                    vdoth = (v_dir * h_dir).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
 
-                hdr = lo_direct + ibl_total * final_ao + final_em
+                    alpha = final_rough * final_rough
+                    alpha2 = (alpha * alpha).clamp(min=1e-6)
+                    d_den = ndoth * ndoth * (alpha2 - 1.0) + 1.0
+                    d_ggx = alpha2 / (math.pi * d_den * d_den + 1e-7)
+
+                    k_dir = ((final_rough + 1.0) ** 2) * 0.125
+                    vis_term = 0.25 / ((ndotv * (1.0 - k_dir) + k_dir) * (ndotl * (1.0 - k_dir) + k_dir))
+                    f_dir = f0 + (1.0 - f0) * ((1.0 - vdoth) ** 5)
+                    kd_dir = (1.0 - f_dir) * (1.0 - final_metal)
+                    brdf = kd_dir * final_albedo * (1.0 / math.pi) + (d_ggx * vis_term) * f_dir * energy_comp
+
+                    lo_direct = brdf * s_col.view(1, 3) * (ndotl * sh_vis)
+
+                    # Punctual multi-light direct shading (PointLight & SpotLight, up to 32 lights)
+                    all_punctual: list[tuple[bool, Any]] = [(False, pl) for pl in point_lights] + [
+                        (True, sl) for sl in spot_lights
+                    ]
+                    for is_spot, light in all_punctual[:32]:
+                        l_pos = torch.as_tensor(light.position, dtype=torch.float32, device=dev).view(1, 3)
+                        l_col = torch.as_tensor(light.color, dtype=torch.float32, device=dev).view(1, 3)
+                        l_int = torch.as_tensor(light.intensity, dtype=torch.float32, device=dev).view(1, 1)
+                        l_rng = torch.as_tensor(light.range, dtype=torch.float32, device=dev).clamp(min=1e-3).view(1, 1)
+                        to_l = l_pos - pos
+                        dist2 = (to_l * to_l).sum(dim=-1, keepdim=True)
+                        rng2 = l_rng * l_rng
+                        in_rng = (dist2 < rng2).to(torch.float32)
+                        pl_dir = to_l * torch.rsqrt(dist2.clamp(min=1e-8))
+                        pl_ndotl = (final_n * pl_dir).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+                        d_ratio2 = dist2 / rng2
+                        win = (1.0 - d_ratio2 * d_ratio2).clamp(0.0, 1.0)
+                        atten = ((win * win) / (dist2 + 0.05)) * in_rng
+                        if is_spot:
+                            sp_dir = normalize(torch.as_tensor(light.direction, dtype=torch.float32, device=dev)).view(1, 3)
+                            in_rad = torch.as_tensor(light.inner_cone_deg, dtype=torch.float32, device=dev) * (math.pi / 180.0)
+                            out_rad = torch.as_tensor(light.outer_cone_deg, dtype=torch.float32, device=dev) * (math.pi / 180.0)
+                            cos_in = torch.cos(in_rad)
+                            cos_out = torch.cos(out_rad)
+                            inv_cd = 1.0 / (cos_in - cos_out).clamp(min=1e-4)
+                            cd = (-pl_dir * sp_dir).sum(dim=-1, keepdim=True)
+                            spot_t = ((cd - cos_out) * inv_cd).clamp(0.0, 1.0)
+                            atten = atten * (spot_t * spot_t)
+
+                        pl_h = normalize(v_dir + pl_dir)
+                        pl_nh = (final_n * pl_h).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+                        pl_vh = (v_dir * pl_h).sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+                        pl_dden = pl_nh * pl_nh * (alpha2 - 1.0) + 1.0
+                        pl_d = alpha2 / (math.pi * pl_dden * pl_dden + 1e-7)
+                        pl_vis = 0.25 / ((ndotv * (1.0 - k_dir) + k_dir) * (pl_ndotl * (1.0 - k_dir) + k_dir))
+                        pl_f = f0 + (1.0 - f0) * ((1.0 - pl_vh) ** 5)
+                        pl_kd = (1.0 - pl_f) * (1.0 - final_metal)
+                        pl_brdf = pl_kd * final_albedo * (1.0 / math.pi) + (pl_d * pl_vis) * pl_f * energy_comp
+                        lo_direct = lo_direct + pl_brdf * (l_col * l_int) * (pl_ndotl * atten)
+
+                    irr = env.sample_irradiance(final_n)
+                    refl = 2.0 * (final_n * v_dir).sum(dim=-1, keepdim=True) * final_n - v_dir
+                    pref_col = env.sample_prefiltered(refl, final_rough.squeeze(-1))
+                    spec_ibl = pref_col * f_ss_ess
+                    kd_ibl = (1.0 - (f_ss_ess + f_ms_ems)).clamp(min=0.0) * (1.0 - final_metal)
+                    ibl_total = spec_ibl + (f_ms_ems + kd_ibl * final_albedo) * irr
+
+                    hdr = lo_direct + ibl_total * final_ao + final_em
                 shaded4 = torch.cat([hdr, torch.ones((n_vis, 1), dtype=torch.float32, device=dev)], dim=-1)
                 alb_met4 = torch.cat([final_albedo, final_metal], dim=-1)
                 nrm_rgh4 = torch.cat([final_n, final_rough], dim=-1)
@@ -5090,9 +5238,14 @@ class PBRPipeline(nn.Module):
         if tr_faces_l:
             tr_faces = torch.cat(tr_faces_l, dim=0)
             tr_glob = torch.cat(tr_glob_l, dim=0)
-            vis_tr, depth_tr, g_pix, g_bary = self._rasterize_vis_pure_pytorch(
-                clip_all, tr_faces, tr_glob, curr_depth, width, height, cull=self.cull
-            )
+            if use_metal_diff:
+                vis_tr, depth_tr, g_pix, g_bary = self._rasterize_vis_metal_diff(
+                    clip_all, tr_faces, tr_glob, all_faces, curr_depth, width, height, cull=self.cull
+                )
+            else:
+                vis_tr, depth_tr, g_pix, g_bary = self._rasterize_vis_pure_pytorch(
+                    clip_all, tr_faces, tr_glob, curr_depth, width, height, cull=self.cull
+                )
             if g_pix.numel() > 0:
                 opaque_col_2d = out_col_flat.reshape(height, width, 4)
                 opaque_dep_2d = curr_depth
