@@ -160,13 +160,25 @@ def aces_tonemap_diff(hdr_rgb: Tensor, exposure: float = 1.0, gamma: float = 2.2
     return mapped.clamp(min=1e-6).pow(1.0 / gamma)
 
 
-def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    candidates = (
-        ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc"]
-        if bold
-        else ["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Helvetica.ttc"]
-    )
-    for fp in candidates:
+def _load_sans(size: int, weight: str = "regular") -> ImageFont.ImageFont:
+    idx_map = {"ultralight": 5, "light": 7, "regular": 0, "medium": 10, "bold": 1}
+    hn = Path("/System/Library/Fonts/HelveticaNeue.ttc")
+    if hn.exists():
+        try:
+            return ImageFont.truetype(str(hn), size=size, index=idx_map.get(weight, 0))
+        except OSError:
+            pass
+    for fp in ("/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial.ttf"):
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except OSError:
+                pass
+    return ImageFont.load_default()
+
+
+def _load_mono(size: int) -> ImageFont.ImageFont:
+    for fp in ("/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/SFNSMono.ttf"):
         if Path(fp).exists():
             try:
                 return ImageFont.truetype(fp, size=size)
@@ -183,17 +195,16 @@ def _rgb_u8_to_fb(rgb_u8: np.ndarray, dummy_depth: Tensor) -> gfx.Framebuffer:
 
 
 def _confidence_colormap(p: np.ndarray) -> np.ndarray:
-    """Map `[0, 1]` confidence to perceptual crimson -> amber -> emerald RGB `[0, 255]`."""
+    """Map `[0, 1]` confidence to a restrained scientific crimson -> ochre -> teal-emerald ramp."""
     p = np.clip(p, 0.0, 1.0)
-    # 4-stop refined diagnostic palette (dark crimson -> terracotta -> warm amber -> rich emerald)
-    stops_x = np.array([0.00, 0.20, 0.50, 0.80, 1.00], dtype=np.float32)
+    stops_x = np.array([0.00, 0.22, 0.50, 0.78, 1.00], dtype=np.float32)
     stops_c = np.array(
         [
-            [148.0, 28.0, 42.0],    # 0.00: deep blind-spot crimson
-            [218.0, 74.0, 62.0],    # 0.20: failure red-coral
-            [232.0, 178.0, 64.0],   # 0.50: uncertain amber
-            [58.0, 186.0, 122.0],   # 0.80: reliable green
-            [26.0, 214.0, 134.0],   # 1.00: peak emerald
+            [128.0, 28.0, 40.0],    # 0.00: deep crimson blind spot
+            [196.0, 74.0, 62.0],    # 0.22: muted terracotta
+            [210.0, 162.0, 70.0],   # 0.50: warm ochre
+            [58.0, 166.0, 122.0],   # 0.78: sage-emerald
+            [34.0, 194.0, 134.0],   # 1.00: clean emerald peak
         ],
         dtype=np.float32,
     )
@@ -284,30 +295,27 @@ def render_polar_heatmap_rgba(
     img = Image.fromarray(np.clip(comp + 0.5, 0, 255).astype(np.uint8))
     dr = ImageDraw.Draw(img)
 
-    # Elevation rings & crosshairs
-    f_lbl = _load_font(13, bold=True)
-    f_ring = _load_font(11, bold=True)
+    # Elevation rings & subtle compass ticks
+    f_lbl = _load_mono(11)
+    f_ring = _load_mono(10)
     for ring_el in (15.0, 35.0, 55.0):
         rr_i = radius * (EL_MAX_DEG - ring_el) / (EL_MAX_DEG - EL_MIN_DEG)
-        dr.ellipse([cx - rr_i, cy - rr_i, cx + rr_i, cy + rr_i], outline=(48, 56, 70), width=1)
-        dr.text((cx + 4, cy - rr_i + 1), f"{int(ring_el)}°", fill=(230, 236, 246), font=f_ring)
+        dr.ellipse([cx - rr_i, cy - rr_i, cx + rr_i, cy + rr_i], outline=(38, 38, 38), width=1)
+        dr.text((cx + 4, cy - rr_i + 1), f"{int(ring_el)}°", fill=(214, 214, 210), font=f_ring)
 
-    dr.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], outline=(112, 124, 144), width=2)
-    # Subtle cardinal ticks
+    dr.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], outline=(82, 82, 80), width=1)
     for deg in (0, 90, 180, -90):
         a = math.radians(deg)
-        x0, y0 = cx + (radius - 5) * math.sin(a), cy + (radius - 5) * math.cos(a)
+        x0, y0 = cx + (radius - 4) * math.sin(a), cy + (radius - 4) * math.cos(a)
         x1, y1 = cx + (radius + 4) * math.sin(a), cy + (radius + 4) * math.cos(a)
-        dr.line([(x0, y0), (x1, y1)], fill=(140, 152, 172), width=2)
+        dr.line([(x0, y0), (x1, y1)], fill=(116, 116, 112), width=1)
 
-    # Center dot = Top-down pole
-    dr.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=(230, 236, 246))
+    dr.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=(224, 224, 220))
 
-    # Cardinal labels outside the rim
-    dr.text((cx - 28, cy + radius + 6), "Front 0°", fill=(224, 232, 244), font=f_lbl)
-    dr.text((cx - 30, cy - radius - 22), "Back 180°", fill=(186, 196, 214), font=f_lbl)
-    dr.text((cx + radius + 5, cy - 7), "+90°", fill=(186, 196, 214), font=f_lbl)
-    dr.text((cx - radius - 34, cy - 7), "-90°", fill=(186, 196, 214), font=f_lbl)
+    dr.text((cx - 26, cy + radius + 7), "0° front", fill=(182, 182, 178), font=f_lbl)
+    dr.text((cx - 28, cy - radius - 19), "180° back", fill=(136, 136, 132), font=f_lbl)
+    dr.text((cx + radius + 6, cy - 6), "+90°", fill=(136, 136, 132), font=f_lbl)
+    dr.text((cx - radius - 34, cy - 6), "-90°", fill=(136, 136, 132), font=f_lbl)
     return img, cx, cy, radius
 
 
@@ -577,32 +585,30 @@ def run_diagnostic(
             flush=True,
         )
 
-    # 3. Compose 1280x720 Diagnostic Dashboard PNG + Hook-First MP4
+    # 3. Compose minimal cinema / technical plate (1280x720, matte #0a0a0a, zero cards/pills/bars)
     out_asset = out_dir / asset_key
     out_asset.mkdir(parents=True, exist_ok=True)
     vid_w, vid_h, fps = 1280, 720, 24
-    radar_sz = 342
-    card_bg = (20, 23, 30)
+    radar_sz = 356
+    bg = (10, 10, 10)
+    hairline = (36, 36, 36)
+    ink_hi = (236, 236, 234)
+    ink_mid = (146, 146, 142)
+    ink_dim = (98, 98, 94)
 
-    # Pre-render both static polar heatmap bases once!
     radar_bases: list[tuple[Image.Image, float, float, float]] = [
-        render_polar_heatmap_rgba(d.grid_prob, el_vals_deg, size=radar_sz, bg_rgb=card_bg) for d in diagnostics
+        render_polar_heatmap_rgba(d.grid_prob, el_vals_deg, size=radar_sz, bg_rgb=bg) for d in diagnostics
     ]
 
-    # Pre-render colorbar image once
-    cb_w, cb_h = 180, 12
+    cb_w, cb_h = 148, 8
     cb_grad = _confidence_colormap(np.linspace(0.0, 1.0, cb_w, dtype=np.float32)[None, :].repeat(cb_h, axis=0))
     cb_img = Image.fromarray(cb_grad)
 
-    f_title = _load_font(25, bold=True)
-    f_sub = _load_font(14)
-    f_card = _load_font(20, bold=True)
-    f_csub = _load_font(13)
-    f_pill = _load_font(14, bold=True)
-    f_mb = _load_font(15, bold=True)
-    f_sm = _load_font(13)
-    f_smb = _load_font(13, bold=True)
-    f_xs = _load_font(12)
+    f_title = _load_sans(21, "regular")
+    f_sub = _load_sans(13, "light")
+    f_model = _load_sans(18, "medium")
+    f_mono = _load_mono(13)
+    f_mono_sm = _load_mono(12)
     grp_lbl = str(spec["group_label"])
 
     n_steps_anim = max(
@@ -612,39 +618,36 @@ def run_diagnostic(
         len(diagnostics[1].min_traj),
     )
 
-    def compose_frame(step_idx: int, badge: str) -> np.ndarray:
-        cv = Image.new("RGB", (vid_w, vid_h), (13, 15, 20))
+    def compose_frame(step_idx: int, status_txt: str) -> np.ndarray:
+        cv = Image.new("RGB", (vid_w, vid_h), bg)
         dr = ImageDraw.Draw(cv)
 
-        # Header
-        dr.text((24, 13), f"3D Vision Model X-Ray: ResNet-50 vs. ViT-B/16 — {spec['display_name']}", fill=(242, 246, 252), font=f_title)
+        # Quiet technical header
+        dr.text((24, 20), f"3D viewpoint reliability: ResNet-50 vs. ViT-B/16", fill=ink_hi, font=f_title)
         dr.text(
-            (24, 44),
-            "360° viewing-dome reliability map (green = reliable, red = blind spot) + live PyTorch loss.backward() camera trajectories via TorchGFX",
-            fill=(158, 168, 186),
+            (24, 48),
+            f"{spec['display_name']} · 360° viewing hemisphere + live loss.backward() camera paths via TorchGFX",
+            fill=ink_mid,
             font=f_sub,
         )
-        dr.rounded_rectangle([vid_w - 224, 14, vid_w - 24, 46], radius=6, fill=(30, 35, 46), outline=(72, 82, 100))
-        dr.text((vid_w - 208, 22), badge, fill=(238, 242, 248), font=f_mb)
+        dr.text((vid_w - 24 - dr.textlength(status_txt, font=f_mono), 26), status_txt, fill=ink_mid, font=f_mono)
+        dr.line([(24, 78), (vid_w - 24, 78)], fill=hairline, width=1)
+        # Clean vertical architectural divider splitting the two models
+        dr.line([(vid_w // 2, 92), (vid_w // 2, 658)], fill=hairline, width=1)
 
-        # Two side-by-side model diagnostic cards
-        card_xs = (24, 652)
-        card_w, card_y, card_h = 604, 76, 584
+        half_xs = (24, 662)
+        half_w = 594
         for idx, diag in enumerate(diagnostics):
-            cx0 = card_xs[idx]
-            dr.rounded_rectangle([cx0, card_y, cx0 + card_w, card_y + card_h], radius=10, fill=card_bg, outline=(46, 54, 68))
+            hx = half_xs[idx]
+            hy = 94
 
-            # Card header: Model Name + 3D Dome Coverage Pill
-            dr.text((cx0 + 16, card_y + 12), diag.name, fill=(242, 246, 252), font=f_card)
-            dr.text((cx0 + 16, card_y + 35), diag.subtitle, fill=(142, 152, 170), font=f_csub)
+            # Clean typography-only model header (no pills or boxes)
+            dr.text((hx, hy), diag.name, fill=ink_hi, font=f_model)
+            dr.text((hx, hy + 24), diag.subtitle, fill=ink_dim, font=f_mono_sm)
+            cov_txt = f"coverage {diag.coverage_pct:.0f}%   mean {diag.mean_prob_pct:.1f}%"
+            dr.text((hx + half_w - dr.textlength(cov_txt, font=f_mono_sm), hy + 6), cov_txt, fill=ink_mid, font=f_mono_sm)
 
-            cov_txt = f"3D Dome Coverage: {diag.coverage_pct:.0f}%"
-            pill_col = (44, 92, 68) if diag.coverage_pct >= 60.0 else (106, 62, 42)
-            pill_out = (84, 178, 126) if diag.coverage_pct >= 60.0 else (208, 124, 78)
-            dr.rounded_rectangle([cx0 + card_w - 220, card_y + 12, cx0 + card_w - 16, card_y + 43], radius=6, fill=pill_col, outline=pill_out)
-            dr.text((cx0 + card_w - 206, card_y + 19), cov_txt, fill=(242, 248, 244), font=f_pill)
-
-            # Left: 360° Polar Reliability Map + Live +grad / -grad Trajectories
+            # Left: 360° Polar Reliability Dome + Live +grad / -grad Trajectories
             r_base, rcx, rcy, rrad = radar_bases[idx]
             radar_img = r_base.copy()
             rdr = ImageDraw.Draw(radar_img)
@@ -655,82 +658,68 @@ def run_diagnostic(
             max_pts = [_polar_xy(s.az_deg, s.el_deg, rcx, rcy, rrad) for s in diag.max_traj[: i_max + 1]]
             min_pts = [_polar_xy(s.az_deg, s.el_deg, rcx, rcy, rrad) for s in diag.min_traj[: i_min + 1]]
 
-            _draw_trajectory(rdr, max_pts, (120, 255, 190), (88, 248, 168))
-            _draw_trajectory(rdr, min_pts, (255, 155, 145), (255, 92, 88))
+            _draw_trajectory(rdr, max_pts, (124, 232, 178), (88, 224, 158))
+            _draw_trajectory(rdr, min_pts, (238, 134, 124), (232, 96, 90))
 
-            # Start marker clearly on top
             sx, sy = _polar_xy(start_az_deg, start_el_deg, rcx, rcy, rrad)
-            rdr.ellipse([sx - 6, sy - 6, sx + 6, sy + 6], fill=(246, 248, 252), outline=(14, 16, 22), width=2)
+            rdr.ellipse([sx - 5, sy - 5, sx + 5, sy + 5], fill=(242, 242, 240), outline=(10, 10, 10), width=2)
 
-            rx0, ry0 = cx0 + 16, card_y + 82
+            rx0, ry0 = hx - 4, hy + 72
             cv.paste(radar_img, (rx0, ry0))
 
-            # Concise polar dome caption directly below map
-            cap_y = ry0 + radar_sz + 10
-            dr.text((rx0 + 6, cap_y), "360° Viewing Hemisphere", fill=(224, 230, 242), font=f_smb)
-            dr.text((rx0 + 6, cap_y + 19), f"Center = top ({int(EL_MAX_DEG)}°)  •  Edge = eye-level ({int(EL_MIN_DEG)}°)", fill=(154, 164, 182), font=f_xs)
-            dr.text((rx0 + 6, cap_y + 37), f"Mean dome p({grp_lbl}): {diag.mean_prob_pct:.1f}%", fill=(176, 186, 204), font=f_sm)
+            cap_y = ry0 + radar_sz + 18
+            dr.text((hx, cap_y), "360° viewing hemisphere", fill=ink_mid, font=f_mono_sm)
+            dr.text((hx, cap_y + 18), f"center top ({int(EL_MAX_DEG)}°) · edge eye-level ({int(EL_MIN_DEG)}°)", fill=ink_dim, font=f_mono_sm)
 
-            # Right column inside card: Top = +grad Peak 3D View, Bottom = -grad Blind-Spot 3D View
-            pv_x = cx0 + 374
-            pv_sz = 200
-            for row_i, (tag, border_col, tag_bg, snap, fr_u8) in enumerate(
+            # Right: Two clean borderless 212x212 3D camera plates (zero floating pills or progress bars)
+            pv_x = hx + half_w - 216
+            pv_sz = 216
+            for row_i, (prefix, accent_col, snap, fr_u8) in enumerate(
                 [
-                    ("+grad Strength", (72, 210, 136), (26, 78, 52), diag.max_traj[i_max], diag.max_frames[i_max]),
-                    ("-grad Blind Spot", (240, 96, 92), (102, 34, 38), diag.min_traj[i_min], diag.min_frames[i_min]),
+                    ("+grad", (102, 214, 154), diag.max_traj[i_max], diag.max_frames[i_max]),
+                    ("-grad", (232, 108, 102), diag.min_traj[i_min], diag.min_frames[i_min]),
                 ]
             ):
-                pv_y = card_y + 62 + row_i * 258
+                pv_y = hy + 54 + row_i * 264
                 im_pv = Image.fromarray(fr_u8).resize((pv_sz, pv_sz), Image.Resampling.LANCZOS)
                 cv.paste(im_pv, (pv_x, pv_y))
-                dr.rectangle([pv_x, pv_y, pv_x + pv_sz - 1, pv_y + pv_sz - 1], outline=border_col, width=2)
+                dr.rectangle([pv_x, pv_y, pv_x + pv_sz - 1, pv_y + pv_sz - 1], outline=(34, 34, 34), width=1)
 
-                # Compact floating tag pill in top-left of 3D preview
-                dr.rounded_rectangle([pv_x + 6, pv_y + 6, pv_x + 124, pv_y + 27], radius=4, fill=tag_bg)
-                dr.text((pv_x + 12, pv_y + 9), tag, fill=(244, 248, 252), font=f_xs)
-
-                # Prediction + mini bar cleanly beneath preview
-                ty = pv_y + pv_sz + 5
-                pred_col = (104, 228, 152) if snap.is_correct else (252, 114, 108)
+                ty = pv_y + pv_sz + 8
                 short_lbl = (
                     snap.top1_label.replace("Polaroid camera", "Polaroid")
                     .replace("reflex camera", "SLR cam")
                     .replace("pencil sharpener", "sharpener")
                     .replace("cassette player", "cassette")
                 )
-                dr.text((pv_x, ty), f"{short_lbl[:12]} ({snap.top1_prob*100:.0f}%)", fill=pred_col, font=f_smb)
-                p_txt = f"p={snap.acc_prob*100:.1f}%"
-                p_w = dr.textlength(p_txt, font=f_xs)
-                dr.text((pv_x + pv_sz - p_w, ty + 1), p_txt, fill=(182, 192, 208), font=f_xs)
-                by = ty + 20
-                dr.rounded_rectangle([pv_x, by, pv_x + pv_sz, by + 8], radius=4, fill=(38, 44, 56))
-                fw = max(3, int(round(pv_sz * min(1.0, max(0.0, snap.acc_prob)))))
-                bar_col = (72, 210, 136) if (snap.is_correct and snap.acc_prob >= 0.40) else ((238, 178, 72) if snap.is_correct else (238, 92, 88))
-                dr.rounded_rectangle([pv_x, by, pv_x + fw, by + 8], radius=4, fill=bar_col)
-                dr.text((pv_x, by + 11), f"az {snap.az_deg:+.0f}°  •  el {snap.el_deg:.0f}°", fill=(148, 158, 176), font=f_xs)
+                lbl_col = (108, 216, 158) if snap.is_correct else (232, 112, 106)
+                dr.text((pv_x, ty), f"{prefix}", fill=accent_col, font=f_mono_sm)
+                dr.text((pv_x + 44, ty), f"{short_lbl[:11]} ({snap.top1_prob*100:.0f}%)", fill=lbl_col, font=f_mono_sm)
+                dr.text((pv_x, ty + 18), f"p({grp_lbl}) {snap.acc_prob*100:4.1f}%  ·  {snap.az_deg:+.0f}°/{snap.el_deg:.0f}°", fill=ink_dim, font=f_mono_sm)
 
-        # Clean global legend footer
-        fy = 676
-        dr.text((24, fy + 4), "0% Blind", fill=(238, 102, 96), font=f_smb)
-        cv.paste(cb_img, (90, fy + 6))
-        dr.rectangle([90, fy + 6, 90 + cb_w - 1, fy + 6 + cb_h - 1], outline=(76, 86, 104), width=1)
-        dr.text((90 + cb_w + 8, fy + 4), "100% Strong", fill=(96, 224, 152), font=f_smb)
+        # Quiet bottom hairline technical legend
+        dr.line([(24, 672), (vid_w - 24, 672)], fill=hairline, width=1)
+        fy = 686
+        dr.text((24, fy), "0%", fill=ink_dim, font=f_mono_sm)
+        cv.paste(cb_img, (48, fy + 4))
+        dr.text((48 + cb_w + 8, fy), "100%", fill=ink_dim, font=f_mono_sm)
 
-        # Right-side trajectory legend
-        lx = 398
-        dr.ellipse([lx, fy + 5, lx + 12, fy + 17], fill=(246, 248, 252), outline=(60, 68, 82), width=1)
-        dr.text((lx + 18, fy + 4), "Start", fill=(214, 222, 236), font=f_sm)
-        dr.line([(lx + 68, fy + 11), (lx + 92, fy + 11)], fill=(88, 248, 168), width=3)
-        dr.text((lx + 99, fy + 4), "+grad Strength", fill=(132, 236, 178), font=f_smb)
-        dr.line([(lx + 216, fy + 11), (lx + 240, fy + 11)], fill=(255, 96, 92), width=3)
-        dr.text((lx + 247, fy + 4), "-grad Blind Spot", fill=(252, 134, 128), font=f_smb)
-        dr.text((vid_w - 314, fy + 4), "Fixed 3D mesh & studio lights • 0 pixel edits", fill=(154, 164, 182), font=f_sm)
+        lx = 266
+        dr.ellipse([lx, fy + 3, lx + 8, fy + 11], fill=(242, 242, 240))
+        dr.text((lx + 14, fy), "start", fill=ink_mid, font=f_mono_sm)
+        dr.line([(lx + 72, fy + 7), (lx + 92, fy + 7)], fill=(102, 214, 154), width=2)
+        dr.text((lx + 98, fy), "+grad peak", fill=ink_mid, font=f_mono_sm)
+        dr.line([(lx + 194, fy + 7), (lx + 214, fy + 7)], fill=(232, 108, 102), width=2)
+        dr.text((lx + 220, fy), "-grad blind spot", fill=ink_mid, font=f_mono_sm)
+
+        rt = "fixed 3D mesh & lights · 0 pixel edits · torchgfx"
+        dr.text((vid_w - 24 - dr.textlength(rt, font=f_mono_sm), fy), rt, fill=ink_dim, font=f_mono_sm)
         return np.asarray(cv, dtype=np.uint8)
 
-    final_u8 = compose_frame(n_steps_anim - 1, "3D Diagnostic Result")
+    final_u8 = compose_frame(n_steps_anim - 1, f"step {n_steps_anim - 1:02d} / {n_steps_anim - 1:02d}")
     png_path = out_asset / "diagnostic_map.png"
     Image.fromarray(final_u8).save(png_path)
-    print(f"  [3/3] Saved static 3D X-Ray PNG -> {png_path}", flush=True)
+    print(f"  [3/3] Saved minimal cinema 3D X-Ray PNG -> {png_path}", flush=True)
 
     dummy_d = torch.ones((vid_h, vid_w), dtype=torch.float32)
     mp4_path = out_asset / "diagnostic_map.mp4"
@@ -738,17 +727,17 @@ def run_diagnostic(
         hook_fb = _rgb_u8_to_fb(final_u8, dummy_d)
         for _ in range(int(fps * 1.8)):
             rec.write_frame(hook_fb)
-        f0_fb = _rgb_u8_to_fb(compose_frame(0, "Step 0 (Start Pose)"), dummy_d)
+        f0_fb = _rgb_u8_to_fb(compose_frame(0, f"step 00 / {n_steps_anim - 1:02d}"), dummy_d)
         for _ in range(int(fps * 0.8)):
             rec.write_frame(f0_fb)
         rep = max(2, int(round((fps * 6.0) / max(n_steps_anim, 1))))
         for s in range(n_steps_anim):
-            fb = _rgb_u8_to_fb(compose_frame(s, f"Backprop Step {s:2d} / {n_steps_anim - 1}"), dummy_d)
+            fb = _rgb_u8_to_fb(compose_frame(s, f"step {s:02d} / {n_steps_anim - 1:02d}"), dummy_d)
             for _ in range(rep):
                 rec.write_frame(fb)
         for _ in range(int(fps * 2.5)):
             rec.write_frame(hook_fb)
-    print(f"  [3/3] Saved hook-first 3D X-Ray MP4 -> {mp4_path} (total {time.perf_counter() - t0:.1f}s)", flush=True)
+    print(f"  [3/3] Saved minimal cinema 3D X-Ray MP4 -> {mp4_path} (total {time.perf_counter() - t0:.1f}s)", flush=True)
 
 
 def main() -> None:

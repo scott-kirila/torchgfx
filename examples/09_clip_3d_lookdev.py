@@ -127,13 +127,25 @@ def aces_tonemap_diff(hdr_rgb: Tensor, exposure: float = 1.0, gamma: float = 2.2
     return mapped.clamp(min=1e-6).pow(1.0 / gamma)
 
 
-def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    candidates = (
-        ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc"]
-        if bold
-        else ["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Helvetica.ttc"]
-    )
-    for fp in candidates:
+def _load_sans(size: int, weight: str = "regular") -> ImageFont.ImageFont:
+    idx_map = {"ultralight": 5, "light": 7, "regular": 0, "medium": 10, "bold": 1}
+    hn = Path("/System/Library/Fonts/HelveticaNeue.ttc")
+    if hn.exists():
+        try:
+            return ImageFont.truetype(str(hn), size=size, index=idx_map.get(weight, 0))
+        except OSError:
+            pass
+    for fp in ("/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial.ttf"):
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except OSError:
+                pass
+    return ImageFont.load_default()
+
+
+def _load_mono(size: int) -> ImageFont.ImageFont:
+    for fp in ("/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/SFNSMono.ttf"):
         if Path(fp).exists():
             try:
                 return ImageFont.truetype(fp, size=size)
@@ -265,7 +277,8 @@ def render_lookdev(
     obj_h: float,
     pbr: gfx.PBRPipeline,
     shadow_pass: gfx.ShadowMapPass,
-    size: int = 224,
+    width: int = 224,
+    height: int = 224,
 ) -> tuple[Tensor, dict[str, object]]:
     albedo, metallic, roughness, sun_dir, sun_color, point_lights, env, meta = rig.build_scene_params()
     if ao_map is not None:
@@ -301,8 +314,8 @@ def render_lookdev(
         smap = shadow_pass(sl, mesh_casters=[(mesh, xf)])
 
     gb = pbr.render_scene(
-        size,
-        size,
+        width,
+        height,
         cam,
         [floor_inst, (mesh, xf, mat)],
         env,
@@ -354,19 +367,25 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
     pbr = gfx.PBRPipeline(cull="none")
     shadow_pass = gfx.ShadowMapPass(resolution=512, cull="none")
 
-    target_pt = torch.tensor([0.0, obj_h * 0.48, 0.0], dtype=torch.float32, device=dev)
+    target_pt = torch.tensor([0.0, obj_h * 0.46, 0.0], dtype=torch.float32, device=dev)
     up_vec = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
     cam_dist = 2.52
     hero_az_deg, hero_el_deg = -22.0, 7.0
 
-    def make_cam(az_deg: float, el_deg: float = hero_el_deg) -> gfx.Camera:
+    # Tall cinema display plate (304x452) keeps exact same horizontal framing as square 224x224 CLIP view
+    plate_w, plate_h = 304, 452
+    plate_aspect = plate_w / float(plate_h)
+    plate_fov_y = 2.0 * math.atan(math.tan(math.radians(38.0) * 0.5) / plate_aspect)
+
+    def make_cam(az_deg: float, el_deg: float = hero_el_deg, aspect: float = 1.0, fov_y: float = math.radians(38.0)) -> gfx.Camera:
         d = _spherical_dir(
             torch.tensor(math.radians(az_deg), device=dev),
             torch.tensor(math.radians(el_deg), device=dev),
         )
-        return gfx.Camera(eye=target_pt + cam_dist * d, target=target_pt, up=up_vec, fov_y=math.radians(38.0), aspect=1.0, near=0.1, far=24.0)
+        return gfx.Camera(eye=target_pt + cam_dist * d, target=target_pt, up=up_vec, fov_y=fov_y, aspect=aspect, near=0.1, far=24.0)
 
     hero_cam = make_cam(hero_az_deg, hero_el_deg)
+    hero_plate_cam = make_cam(hero_az_deg, hero_el_deg, aspect=plate_aspect, fov_y=plate_fov_y)
     train_cams = [make_cam(-28.0, 7.0), make_cam(0.0, 9.0), make_cam(28.0, 7.0)]
 
     clip_model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai", quick_gelu=True)
@@ -392,17 +411,17 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
     # Silky 360° turntable (108 frames = 4.5s @ 24fps)
     n_orbit = 108
     orbit_azs = [hero_az_deg + 360.0 * (k / n_orbit) for k in range(n_orbit)]
-    render_sz = 300
     base_rig = DifferentiableStudioLookdevRig(dev)
     with torch.no_grad():
-        base_hero_t, base_meta = render_lookdev(base_rig, hero_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=render_sz)
+        base_hero_t, base_meta = render_lookdev(base_rig, hero_plate_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=plate_w, height=plate_h)
         base_hero_u8 = (base_hero_t.clamp(0, 1).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
         base_orbit: list[np.ndarray] = []
         for oaz in orbit_azs:
-            rt, _ = render_lookdev(base_rig, make_cam(oaz, hero_el_deg), mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=render_sz)
+            oc = make_cam(oaz, hero_el_deg, aspect=plate_aspect, fov_y=plate_fov_y)
+            rt, _ = render_lookdev(base_rig, oc, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=plate_w, height=plate_h)
             base_orbit.append((rt.clamp(0, 1).cpu().numpy() * 255.0 + 0.5).astype(np.uint8))
 
-    print("\n[TorchGFX] === Showcase 09: Text-to-3D Studio Lookdev via CLIP Gradients (1+3 Strip) ===", flush=True)
+    print("\n[TorchGFX] === Showcase 09: Text-to-3D Studio Lookdev via CLIP Gradients (Cinema Reel) ===", flush=True)
     results: list[LookResult] = []
     sample_stride = max(1, steps // 34)
 
@@ -453,7 +472,7 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
         for s in range(steps + 1):
             opt.zero_grad(set_to_none=True)
             cam_s = train_cams[s % len(train_cams)] if (0 < s < steps) else hero_cam
-            rgb, meta = render_lookdev(rig, cam_s, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=224)
+            rgb, meta = render_lookdev(rig, cam_s, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=224, height=224)
 
             rgb_leaf = rgb.detach().cpu().requires_grad_(s < steps)
             xn = (rgb_leaf.permute(2, 0, 1).unsqueeze(0) - clip_mean) / clip_std
@@ -469,7 +488,7 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
                     saved_sims.append(sim_val)
                 else:
                     with torch.no_grad():
-                        rh, _ = render_lookdev(rig, hero_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=224)
+                        rh, _ = render_lookdev(rig, hero_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=224, height=224)
                     saved_sims.append(clip_sim_cpu(rh, e_pos))
             if s > 5 and sim_val > best_sim:
                 best_sim = sim_val
@@ -478,13 +497,10 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
             if s < steps:
                 mean_lum = rgb_leaf.mean()
                 exp_reg = 1.5 * F.relu(0.08 - mean_lum).pow(2) + 1.5 * F.relu(mean_lum - 0.68).pow(2)
-                # Mild physical prior: rough unglazed surfaces (>0.82) shouldn't drift to high metallic without cause
                 m_now = torch.sigmoid(rig.raw_metallic)
                 r_now = 0.07 + 0.86 * torch.sigmoid(rig.raw_roughness)
-                dielectric_reg = 0.025 * (F.relu(r_now - 0.78) * m_now).cpu()
                 loss = -sim_pos + 0.30 * sim_neg + exp_reg
                 loss.backward()
-                # Also add tiny physical prior grad on raw_metallic directly when roughness > 0.78
                 if float(r_now.detach().item()) > 0.78:
                     (0.03 * F.relu(r_now - 0.78) * m_now).backward()
                 rgb.backward(rgb_leaf.grad.to(dev))
@@ -495,7 +511,7 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
 
         rig.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
         with torch.no_grad():
-            rh_best, best_meta = render_lookdev(rig, hero_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=224)
+            rh_best, best_meta = render_lookdev(rig, hero_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=224, height=224)
             best_hero_sim = clip_sim_cpu(rh_best, e_pos)
             saved_states[-1] = best_state
             saved_metas[-1] = best_meta
@@ -504,13 +520,14 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
             opt_frames: list[np.ndarray] = []
             for st in saved_states:
                 rig.load_state_dict({k: v.to(dev) for k, v in st.items()})
-                r_hi, _ = render_lookdev(rig, hero_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=render_sz)
+                r_hi, _ = render_lookdev(rig, hero_plate_cam, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=plate_w, height=plate_h)
                 opt_frames.append((r_hi.clamp(0, 1).cpu().numpy() * 255.0 + 0.5).astype(np.uint8))
 
             rig.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
             orbit_frames: list[np.ndarray] = []
             for oaz in orbit_azs:
-                r_orb, _ = render_lookdev(rig, make_cam(oaz, hero_el_deg), mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, size=render_sz)
+                oc = make_cam(oaz, hero_el_deg, aspect=plate_aspect, fov_y=plate_fov_y)
+                r_orb, _ = render_lookdev(rig, oc, mesh, xf, normal_map, ao_map, floor_inst, obj_h, pbr, shadow_pass, width=plate_w, height=plate_h)
                 orbit_frames.append((r_orb.clamp(0, 1).cpu().numpy() * 255.0 + 0.5).astype(np.uint8))
 
         results.append(
@@ -531,198 +548,110 @@ def run_lookdev(steps: int, out_dir: Path, asset_dir: Path, dev: torch.device) -
             flush=True,
         )
 
-    # Compose crisp 1280x720 4-column (1 Neutral + 3 Big CLIP Looks) PNG + Fast-Spin Hook-First MP4!
+    # Compose minimal cinema / VFX lookdev reel (1280x720, matte #0a0a0a, zero cards/pills/bars)
     out_dir.mkdir(parents=True, exist_ok=True)
     vid_w, vid_h, fps = 1280, 720, 24
-    f_title = _load_font(25, bold=True)
-    f_sub = _load_font(14)
-    f_card = _load_font(18, bold=True)
-    f_mb = _load_font(15, bold=True)
-    f_sm = _load_font(13)
-    f_smb = _load_font(13, bold=True)
-    f_xs = _load_font(12)
+    f_title = _load_sans(22, "regular")
+    f_sub = _load_sans(13, "light")
+    f_lbl = _load_sans(16, "medium")
+    f_mono = _load_mono(13)
+    f_mono_sm = _load_mono(12)
 
-    def _rgb255(vals: object) -> tuple[int, int, int]:
-        arr = list(vals)  # type: ignore[arg-type]
-        return (int(round(float(arr[0]) * 255)), int(round(float(arr[1]) * 255)), int(round(float(arr[2]) * 255)))
+    bg = (10, 10, 10)
+    hairline = (36, 36, 36)
+    ink_hi = (236, 236, 234)
+    ink_mid = (146, 146, 142)
+    ink_dim = (96, 96, 94)
 
-    def _wrap_2lines(dr: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> list[str]:
-        lines: list[str] = []
-        cur = ""
-        for tok in text.split():
-            cand = f"{cur} {tok}".strip()
-            if dr.textlength(cand, font=font) <= max_w:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = tok
-        if cur:
-            lines.append(cur)
-        return lines[:2]
-
-    def compose_dashboard(mode: str, idx: int, badge: str, orbit_deg: float = 0.0) -> np.ndarray:
-        cv = Image.new("RGB", (vid_w, vid_h), (13, 15, 20))
+    def compose_dashboard(mode: str, idx: int, status_txt: str, orbit_deg: float = 0.0) -> np.ndarray:
+        cv = Image.new("RGB", (vid_w, vid_h), bg)
         dr = ImageDraw.Draw(cv)
 
-        dr.text((24, 14), "Text-to-3D Studio Lookdev via CLIP Gradients — TorchGFX", fill=(242, 246, 252), font=f_title)
+        # Quiet VFX header slate
+        dr.text((20, 22), "CLIP-guided 3D lookdev", fill=ink_hi, font=f_title)
         dr.text(
-            (24, 47),
-            "Frozen 3D clay mesh: CLIP loss.backward() aims 3D lights, shadows & PBR shaders (0 pixel edits) — then orbits 360° in 3D",
-            fill=(162, 172, 190),
+            (20, 50),
+            "24 physical scene parameters optimized via loss.backward() · shader, key lamp, 2 rim lights, IBL sky · 0 pixel edits",
+            fill=ink_mid,
             font=f_sub,
         )
-        badge_bg = (30, 58, 82) if mode == "orbit" else (30, 35, 46)
-        badge_out = (88, 186, 242) if mode == "orbit" else (72, 82, 100)
-        dr.rounded_rectangle([vid_w - 258, 14, vid_w - 24, 48], radius=6, fill=badge_bg, outline=badge_out)
-        dr.text((vid_w - 242, 22), badge, fill=(240, 246, 252), font=f_mb)
+        sw = dr.textlength(status_txt, font=f_mono)
+        st_col = ink_hi if mode == "orbit" else ink_mid
+        dr.text((vid_w - 20 - sw, 28), status_txt, fill=st_col, font=f_mono)
+        dr.line([(20, 82), (vid_w - 20, 82)], fill=hairline, width=1)
 
-        # 4 equal tall studio columns: 4 * 294 + 3 * 18 + 2 * 25 = 1280
-        card_w, card_h, card_y, gap, x_start = 294, 584, 84, 18, 25
-        isz = 270
+        # 4 huge edge-to-edge cinema plates: 4 * 304 + 3 * 8 + 2 * 20 = 1280
+        gap, x0, py = 8, 20, 106
+        plate_labels = ["input · neutral clay", '"antique gold"', '"cyberpunk neon"', '"sunset terracotta"']
 
-        # Column 0: Neutral Clay Baseline
-        cx0 = x_start
-        dr.rounded_rectangle([cx0, card_y, cx0 + card_w, card_y + card_h], radius=10, fill=(20, 23, 30), outline=(52, 60, 74))
-        base_fr = base_orbit[idx % n_orbit] if mode == "orbit" else base_hero_u8
-        cv.paste(Image.fromarray(base_fr).resize((isz, isz), Image.Resampling.LANCZOS), (cx0 + 12, card_y + 12))
-        dr.rectangle([cx0 + 12, card_y + 12, cx0 + 12 + isz - 1, card_y + 12 + isz - 1], outline=(76, 84, 100), width=1)
-
-        ty = card_y + 12 + isz + 14
-        dr.text((cx0 + 14, ty), "Starting Clay", fill=(238, 242, 248), font=f_card)
-        dr.text((cx0 + 14, ty + 25), "Same neutral matte 3D mesh &", fill=(154, 164, 182), font=f_sm)
-        dr.text((cx0 + 14, ty + 42), "flat studio light before backprop", fill=(154, 164, 182), font=f_sm)
-
-        sy = ty + 74
-        dr.text((cx0 + 14, sy), "Trainable 3D Rig (24 scalars)", fill=(224, 230, 242), font=f_smb)
-        for j, ln in enumerate(
-            [
-                "• PBR shader: albedo, metal, rough",
-                "• Shadow key lamp: 3D angle & color",
-                "• 2× 3D rim lights: orbit & color",
-                "• Studio IBL dome: sky & softboxes",
-            ]
-        ):
-            dr.text((cx0 + 14, sy + 22 + j * 21), ln, fill=(166, 176, 194), font=f_sm)
-
-        fy_c = card_y + card_h - 62
-        dr.line([(cx0 + 14, fy_c - 10), (cx0 + card_w - 14, fy_c - 10)], fill=(44, 52, 66), width=1)
-        if mode == "orbit":
-            dr.text((cx0 + 14, fy_c), f"Live 360° Orbit: {orbit_deg:5.1f}°", fill=(108, 206, 255), font=f_mb)
-            dr.text((cx0 + 14, fy_c + 22), "Real 3D reflections & shadows", fill=(156, 176, 196), font=f_sm)
-        else:
-            dr.text((cx0 + 14, fy_c), "CLIP: OpenAI ViT-B/32", fill=(192, 202, 218), font=f_smb)
-            dr.text((cx0 + 14, fy_c + 22), "Direct pixel edits: 0", fill=(104, 224, 154), font=f_smb)
-
-        # Columns 1..3: The 3 CLIP-directed 3D studio looks
-        for k, res in enumerate(results):
-            cxk = x_start + (k + 1) * (card_w + gap)
-            dr.rounded_rectangle([cxk, card_y, cxk + card_w, card_y + card_h], radius=10, fill=(20, 23, 30), outline=(52, 60, 76))
-
-            if mode == "orbit":
-                fr = res.orbit_frames[idx % n_orbit]
-                mt = res.opt_metas[-1]
-                sim_now = res.opt_sims[-1]
+        for col in range(4):
+            px = x0 + col * (plate_w + gap)
+            if col == 0:
+                fr = base_orbit[idx % n_orbit] if mode == "orbit" else base_hero_u8
+                spec_line = f"metal {float(base_meta['metallic']):.2f}   rough {float(base_meta['roughness']):.2f}"
+                sub_line = f"orbit {orbit_deg:5.1f}°" if mode == "orbit" else "frozen mesh · flat white light"
             else:
-                fi = min(idx, len(res.opt_frames) - 1)
-                fr = res.opt_frames[fi]
-                mt = res.opt_metas[fi]
-                sim_now = res.opt_sims[fi]
+                res = results[col - 1]
+                if mode == "orbit":
+                    fr = res.orbit_frames[idx % n_orbit]
+                    mt = res.opt_metas[-1]
+                    sim_now = res.opt_sims[-1]
+                else:
+                    fi = min(idx, len(res.opt_frames) - 1)
+                    fr = res.opt_frames[fi]
+                    mt = res.opt_metas[fi]
+                    sim_now = res.opt_sims[fi]
+                spec_line = f"metal {float(mt['metallic']):.2f}   rough {float(mt['roughness']):.2f}"
+                sub_line = f"clip {sim_now:.3f} ({sim_now - res.opt_sims[0]:+.3f})"
 
-            cv.paste(Image.fromarray(fr).resize((isz, isz), Image.Resampling.LANCZOS), (cxk + 12, card_y + 12))
-            dr.rectangle([cxk + 12, card_y + 12, cxk + 12 + isz - 1, card_y + 12 + isz - 1], outline=res.accent, width=2)
+            cv.paste(Image.fromarray(fr), (px, py))
+            # Subtle 1px dark framing hairline only (no loud colored outlines)
+            dr.rectangle([px, py, px + plate_w - 1, py + plate_h - 1], outline=(28, 28, 28), width=1)
 
-            tx, tw = cxk + 14, card_w - 28
-            dr.text((tx, ty), res.title, fill=res.accent, font=f_card)
-            p_lines = _wrap_2lines(dr, res.short_prompt, f_sm, tw)
-            for li, ln in enumerate(p_lines):
-                dr.text((tx, ty + 25 + li * 17), ln, fill=(158, 168, 186), font=f_sm)
+            # Minimal 2-line caption directly below each plate
+            ty = py + plate_h + 18
+            dr.text((px + 2, ty), plate_labels[col], fill=ink_hi if col > 0 else ink_mid, font=f_lbl)
+            dr.text((px + 2, ty + 26), spec_line, fill=ink_mid, font=f_mono_sm)
+            dr.text((px + 2, ty + 45), sub_line, fill=ink_dim, font=f_mono_sm)
 
-            # Wide legible Metallic & Roughness sliders
-            sly = ty + 72
-            for s_lbl, s_val, s_col in [
-                ("Metallic", float(mt["metallic"]), (124, 194, 255)),
-                ("Roughness", float(mt["roughness"]), (246, 198, 102)),
-            ]:
-                dr.text((tx, sly), s_lbl, fill=(196, 204, 218), font=f_sm)
-                v_txt = f"{s_val:.2f}"
-                dr.text((tx + tw - dr.textlength(v_txt, font=f_smb), sly), v_txt, fill=(230, 236, 244), font=f_smb)
-                by = sly + 19
-                dr.rounded_rectangle([tx, by, tx + tw, by + 9], radius=4, fill=(38, 44, 56))
-                fw = max(3, int(round(tw * min(1.0, max(0.0, s_val)))))
-                dr.rounded_rectangle([tx, by, tx + fw, by + 9], radius=4, fill=s_col)
-                sly += 38
-
-            # Learned 3D color swatches cleanly spaced across full card width
-            swy = sly + 6
-            dr.text((tx, swy), "Learned 3D Colors (Mat / Lights)", fill=(184, 194, 210), font=f_xs)
-            swy += 19
-            swatches = [
-                ("Mat", _rgb255(mt["albedo"])),
-                ("Key", _rgb255(mt["sun_rgb"])),
-                ("Rim 1", _rgb255(mt["rim1_rgb"])),
-                ("Rim 2", _rgb255(mt["rim2_rgb"])),
-            ]
-            slot_w = tw // 4
-            for si, (slbl, scol) in enumerate(swatches):
-                sx = tx + si * slot_w
-                dr.rounded_rectangle([sx, swy, sx + 48, swy + 20], radius=4, fill=scol, outline=(168, 176, 192))
-                dr.text((sx + 2, swy + 23), slbl, fill=(148, 158, 176), font=f_xs)
-
-            # CLIP Text Match cleanly at bottom of card
-            dr.line([(tx, fy_c - 10), (tx + tw, fy_c - 10)], fill=(44, 52, 66), width=1)
-            sim0 = res.opt_sims[0]
-            delta = sim_now - sim0
-            dr.text((tx, fy_c), "CLIP Text Match", fill=(168, 178, 196), font=f_sm)
-            d_col = (104, 228, 154) if delta >= 0.03 else (228, 232, 240)
-            dr.text((tx, fy_c + 20), f"{sim_now:.3f}   ({delta:+.3f})", fill=d_col, font=f_card)
-
-        # Clean global footer explaining moving shadows & mesh provenance
-        dr.text(
-            (25, 684),
-            "DamagedHelmet (Khronos CC0, 15.5k tris)  •  Moving floor shadows = CLIP steering the 3D shadow-casting key lamp  •  Rendered in PyTorch (Metal MPS)",
-            fill=(146, 156, 174),
-            font=f_sm,
-        )
+        # Quiet bottom technical slate
+        dr.line([(20, 672), (vid_w - 20, 672)], fill=hairline, width=1)
+        dr.text((20, 686), "DamagedHelmet (Khronos CC0) · shadows move as CLIP steers the 3D key light", fill=ink_dim, font=f_mono_sm)
+        rt_txt = "torchgfx · OpenAI CLIP ViT-B/32 · Metal MPS"
+        dr.text((vid_w - 20 - dr.textlength(rt_txt, font=f_mono_sm), 686), rt_txt, fill=ink_dim, font=f_mono_sm)
         return np.asarray(cv, dtype=np.uint8)
 
     n_opt_frames = len(results[0].opt_frames)
-    final_u8 = compose_dashboard("opt", n_opt_frames - 1, f"CLIP Result (Step {steps})")
+    final_u8 = compose_dashboard("opt", n_opt_frames - 1, f"step {steps:02d} / {steps:02d}")
     png_path = out_dir / "clip_3d_lookdev.png"
     Image.fromarray(final_u8).save(png_path)
-    print(f"[TorchGFX] Saved 1+3 Lookdev PNG -> {png_path}", flush=True)
+    print(f"[TorchGFX] Saved cinema Lookdev PNG -> {png_path}", flush=True)
 
     dummy_d = torch.ones((vid_h, vid_w), dtype=torch.float32)
     mp4_path = out_dir / "clip_3d_lookdev.mp4"
     with gfx.VideoRecorder(mp4_path, vid_w, vid_h, fps=fps) as rec:
         hook_fb = _rgb_u8_to_fb(final_u8, dummy_d)
-        # 1.4s crisp hook thumbnail at t=0
         for _ in range(int(fps * 1.4)):
             rec.write_frame(hook_fb)
-        # 0.5s neutral clay start
-        f0_fb = _rgb_u8_to_fb(compose_dashboard("opt", 0, "Step 0 (Neutral Clay)"), dummy_d)
+        f0_fb = _rgb_u8_to_fb(compose_dashboard("opt", 0, f"step 00 / {steps:02d}"), dummy_d)
         for _ in range(int(fps * 0.5)):
             rec.write_frame(f0_fb)
-        # 2.8s snappy live CLIP backprop sweep -> hits 360° turntable right at t = 4.7s!
         rep = max(1, int(round((fps * 2.8) / max(n_opt_frames, 1))))
         for i in range(n_opt_frames):
             st_num = min(steps, i * sample_stride)
-            fb = _rgb_u8_to_fb(compose_dashboard("opt", i, f"CLIP Backprop {st_num:2d}/{steps}"), dummy_d)
+            fb = _rgb_u8_to_fb(compose_dashboard("opt", i, f"optimizing  {st_num:02d} / {steps:02d}"), dummy_d)
             for _ in range(rep):
                 rec.write_frame(fb)
-        # 0.4s crisp settle before orbiting
         for _ in range(int(fps * 0.4)):
             rec.write_frame(hook_fb)
-        # 4.5s silky 360° 3D turntable orbit (108 frames @ 24fps)
         for oi in range(n_orbit):
             deg = 360.0 * (oi / n_orbit)
-            fb = _rgb_u8_to_fb(compose_dashboard("orbit", oi, "360° 3D Turntable Proof", orbit_deg=deg), dummy_d)
+            fb = _rgb_u8_to_fb(compose_dashboard("orbit", oi, f"360° turntable  {deg:05.1f}°", orbit_deg=deg), dummy_d)
             rec.write_frame(fb)
-        # 1.4s clean hold at end
         for _ in range(int(fps * 1.4)):
             rec.write_frame(hook_fb)
 
-    print(f"[TorchGFX] Saved fast-spin 1+3 MP4 -> {mp4_path} (total {time.perf_counter() - t0:.1f}s)", flush=True)
+    print(f"[TorchGFX] Saved cinema Lookdev MP4 -> {mp4_path} (total {time.perf_counter() - t0:.1f}s)", flush=True)
 
 
 def main() -> None:
