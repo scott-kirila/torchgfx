@@ -717,21 +717,37 @@ def run_diagnostic(
             dr.text((hx, cap_y), "360° viewing hemisphere", fill=ink_mid, font=f_mono_sm)
             dr.text((hx, cap_y + 18), f"center top ({int(EL_MAX_DEG)}°) · edge eye-level ({int(EL_MIN_DEG)}°)", fill=ink_dim, font=f_mono_sm)
 
-            # Right: Two clean 216x216 camera plates
-            pv_x = hx + half_w - 216
-            pv_sz = 216
+            # Right: Two clean 208x208 camera plates + Tufte 5px confidence bar & fixed-position percentage
+            pv_x = hx + half_w - 212
+            pv_sz = 208
+            track_col = (224, 224, 220) if is_paper else (34, 34, 34)
+            bar_pos_col = (26, 148, 96) if is_paper else (74, 198, 138)
+            bar_mid_col = (198, 142, 42) if is_paper else (218, 168, 68)
+            bar_neg_col = (188, 52, 54) if is_paper else (222, 92, 88)
             for row_i, (prefix, accent_col, snap, fr_u8) in enumerate(
                 [
                     ("+grad", pos_txt_col, diag.max_traj[i_max], diag.max_frames[i_max]),
                     ("-grad", neg_txt_col, diag.min_traj[i_min], diag.min_frames[i_min]),
                 ]
             ):
-                pv_y = hy + 54 + row_i * 264
+                pv_y = hy + 48 + row_i * 262
                 im_pv = Image.fromarray(fr_u8).resize((pv_sz, pv_sz), Image.Resampling.LANCZOS)
                 cv.paste(im_pv, (pv_x, pv_y))
                 dr.rectangle([pv_x, pv_y, pv_x + pv_sz - 1, pv_y + pv_sz - 1], outline=frame_col, width=1)
 
-                ty = pv_y + pv_sz + 8
+                # Crisp 4px sharp-cornered editorial confidence meter directly under the plate
+                by = pv_y + pv_sz + 6
+                dr.rectangle([pv_x, by, pv_x + pv_sz - 1, by + 4], fill=track_col)
+                fw = max(2, int(round(pv_sz * min(1.0, max(0.0, snap.acc_prob)))))
+                bcol = (
+                    bar_pos_col
+                    if (snap.is_correct and snap.acc_prob >= 0.40)
+                    else (bar_mid_col if snap.is_correct else bar_neg_col)
+                )
+                dr.rectangle([pv_x, by, pv_x + fw - 1, by + 4], fill=bcol)
+
+                # Row 1: prefix + top-1 label left, pinned right-aligned true-class % (never jumps horizontally!)
+                ty = by + 9
                 short_lbl = (
                     snap.top1_label.replace("Polaroid camera", "Polaroid")
                     .replace("reflex camera", "SLR cam")
@@ -739,9 +755,11 @@ def run_diagnostic(
                     .replace("cassette player", "cassette")
                 )
                 lbl_col = pos_txt_col if snap.is_correct else neg_txt_col
-                dr.text((pv_x, ty), f"{prefix}", fill=accent_col, font=f_mono_sm)
-                dr.text((pv_x + 44, ty), f"{short_lbl[:11]} ({snap.top1_prob*100:.0f}%)", fill=lbl_col, font=f_mono_sm)
-                dr.text((pv_x, ty + 18), f"p({grp_lbl}) {snap.acc_prob*100:4.1f}%  ·  {snap.az_deg:+.0f}°/{snap.el_deg:.0f}°", fill=ink_dim, font=f_mono_sm)
+                dr.text((pv_x, ty), f"{prefix} {short_lbl[:10]}", fill=lbl_col, font=f_mono)
+                pct_txt = f"{snap.acc_prob*100:4.1f}%"
+                dr.text((pv_x + pv_sz - dr.textlength(pct_txt, font=f_mono), ty), pct_txt, fill=ink_hi, font=f_mono)
+                # Row 2: top-1 % and camera angle cleanly below
+                dr.text((pv_x, ty + 18), f"top-1 {snap.top1_prob*100:2.0f}% · {snap.az_deg:+.0f}°/{snap.el_deg:.0f}°", fill=ink_dim, font=f_mono_sm)
 
         # Quiet bottom hairline technical legend
         dr.line([(24, 672), (vid_w - 24, 672)], fill=hairline, width=1)
